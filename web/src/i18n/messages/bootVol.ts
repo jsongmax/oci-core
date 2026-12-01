@@ -52,14 +52,24 @@ const zh = {
   sshKeepHint: '留空沿用实例原来的公钥。',
   cloudInit: 'cloud-init（可选）',
   keepOld: '保留旧引导卷',
-  keepOldSub: '关掉则旧盘随替换一起删除',
+  keepOldSub: '默认关闭：旧盘随替换一起删除，不再占用块存储额度',
   replaceButton: '替换引导卷',
   replaceTransitional: (state: string) =>
     `实例正在 ${state}，要等状态落定才能替换。卡在关机中的话，先在 Oracle 控制台强制停止。`,
   replaceRunning: 'Oracle 会先停机、换盘，再把实例开回来，期间服务中断。',
   replaceFresh: '新系统盘是全新安装，旧盘上的数据不会带过来。',
   replaceKeepOld: (free: number) =>
-    `旧引导卷会保留下来（可挂到别的机器上取数据），但会继续占用块存储额度，免费额度共 ${free} GB。用不着了记得到「存储」页删掉。`,
+    `旧引导卷会保留下来（可挂到别的机器上取数据），但会继续占用块存储额度，免费额度共 ${free} GB。用不着了记得在下方或「资源清单」页删掉。`,
+  replaceOverFreeTrial: (total: number, free: number, over: number) =>
+    `保留旧盘后块存储共 ${total} GB，超出永久免费额度 ${free} GB 共 ${over} GB，试用期结束后超出部分不再免费。不需要旧盘上的数据就关掉「保留旧引导卷」。`,
+  replaceOverFreePaid: (total: number, free: number, over: number) =>
+    `保留旧盘后块存储共 ${total} GB，超出永久免费额度 ${free} GB 共 ${over} GB，超出部分按量计费。不需要旧盘上的数据就关掉「保留旧引导卷」。`,
+  looseTitle: (n: number, gb: number) => `本区域有 ${n} 块未挂载的引导卷，共 ${gb} GB`,
+  looseSub: '多半是以前重装时保留下来的旧盘。它们不属于任何实例，但仍占用块存储额度，确认不需要后可以直接删除。',
+  looseFailed: (msg: string) => `读取未挂载的引导卷失败：${msg}`,
+  looseItem: (gb: number, created: string) => `${gb} GB · 创建于 ${created}`,
+  replaceDoneLoose: (name: string, n: number, gb: number) =>
+    `${name} 已换好新系统。本区域还有 ${n} 块未挂载的引导卷（共 ${gb} GB）占着额度，可在「替换引导卷」卡片里清理。`,
   replaceDeleteOld: '旧引导卷会被删除，上面的数据无法恢复。',
   replaceKeeps: '实例 OCID 与 A1 容量都保留；临时公网 IP 一般不变。',
   lossSystem: '当前系统盘上的系统与数据（新盘是全新安装）',
@@ -121,14 +131,24 @@ const en: typeof zh = {
   sshKeepHint: 'Leave empty to keep the instance\'s current key.',
   cloudInit: 'cloud-init (optional)',
   keepOld: 'Keep old boot volume',
-  keepOldSub: 'If off, the old disk is deleted with the replacement',
+  keepOldSub: 'Off by default: the old disk is deleted with the replacement and stops using block storage',
   replaceButton: 'Replace boot volume',
   replaceTransitional: (state: string) =>
     `The instance is ${state}. Wait until it settles before replacing. If it's stuck stopping, force stop it in the Oracle Console first.`,
   replaceRunning: 'Oracle stops the instance, swaps the disk, then starts it again — service is interrupted meanwhile.',
   replaceFresh: 'The new system disk is a clean install; nothing on the old disk is carried over.',
   replaceKeepOld: (free: number) =>
-    `The old boot volume is kept (you can attach it elsewhere to recover data), but it keeps using block storage — the free allowance is ${free} GB in total. Delete it on the Storage page when you no longer need it.`,
+    `The old boot volume is kept (you can attach it elsewhere to recover data), but it keeps using block storage — the free allowance is ${free} GB in total. Delete it below or on the Resources page when you no longer need it.`,
+  replaceOverFreeTrial: (total: number, free: number, over: number) =>
+    `Keeping the old disk brings block storage to ${total} GB — ${over} GB over the ${free} GB Always Free allowance. The excess stops being free when the trial ends. Turn off "Keep old boot volume" if you don't need its data.`,
+  replaceOverFreePaid: (total: number, free: number, over: number) =>
+    `Keeping the old disk brings block storage to ${total} GB — ${over} GB over the ${free} GB Always Free allowance. The excess is billed by usage. Turn off "Keep old boot volume" if you don't need its data.`,
+  looseTitle: (n: number, gb: number) => `${n} unattached boot volume${n === 1 ? '' : 's'} in this region, ${gb} GB in total`,
+  looseSub: 'Most likely old disks kept from earlier reinstalls. They belong to no instance but still use block storage. Delete them once you\'re sure you don\'t need them.',
+  looseFailed: (msg: string) => `Couldn't load unattached boot volumes: ${msg}`,
+  looseItem: (gb: number, created: string) => `${gb} GB · created ${created}`,
+  replaceDoneLoose: (name: string, n: number, gb: number) =>
+    `${name} is on the new OS. ${n} unattached boot volume${n === 1 ? '' : 's'} (${gb} GB) in this region still use storage — clean them up in the Replace boot volume card.`,
   replaceDeleteOld: 'The old boot volume will be deleted, and its data can\'t be recovered.',
   replaceKeeps: 'The instance OCID and A1 capacity are kept; the ephemeral public IP usually stays the same.',
   lossSystem: 'The OS and data on the current system disk (the new disk is a clean install)',

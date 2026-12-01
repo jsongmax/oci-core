@@ -1463,7 +1463,7 @@ watch(metricHours, () => void loadMetrics())
       <template v-else-if="active === 'storage'">
         <BootVolumeEditor :instance="inst" :account="account"
                           :boot-volume-id="detail?.bootVolume?.id" />
-        <ReplaceBootVolume :instance="inst" />
+        <ReplaceBootVolume :instance="inst" :account="account" />
 
         <SectionCard :title="t.instDrawer.blockVolumes">
           <SkeletonRows v-if="detailLoading" :rows="2" />

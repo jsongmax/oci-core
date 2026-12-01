@@ -4,22 +4,27 @@
  *
  * 对应 Oracle 控制台的 Replace boot volume：实例、OCID、A1 容量都保留，只换系统盘。
  * 在 A1 紧张的区域里，这比「终止再重建」安全得多——删掉的机器很可能再也抢不回来。
+ *
+ * 旧引导卷默认随替换删除：Oracle 默认保留，而免费号的块存储总共只有 200 GB，
+ * 一台 100 GB 的机器重装一次就满了。保留下来的旧盘在这里集中列出，方便清理。
  */
 import { t } from '@/i18n'
 import { computed, ref, watch } from 'vue'
-import type { Instance } from '@/types'
+import type { Account, Instance } from '@/types'
+import type { ResourceVolumeDTO } from '@/api/types'
 import { useStore } from '@/store'
-import { instances as instancesApi, launch as launchApi, type ImageDTO } from '@/api'
+import { accounts as accountsApi, instances as instancesApi, launch as launchApi, type ImageDTO } from '@/api'
 import SectionCard from '@/components/SectionCard.vue'
 import CheckList from '@/components/CheckList.vue'
 import SwitchRow from '@/components/SwitchRow.vue'
 import SkeletonRows from '@/components/SkeletonRows.vue'
 import { ALWAYS_FREE } from '@/lib/freetier'
 import { LIFECYCLE } from '@/lib/lifecycle'
+import { dateText } from '@/lib/adapt'
 
-const props = defineProps<{ instance: Instance }>()
+const props = defineProps<{ instance: Instance; account: Account }>()
 
-const { ask, toastError, trackJob } = useStore()
+const { ask, toast, toastError, trackJob, loadAccounts } = useStore()
 
 /** Oracle 对引导卷的最小容量要求，与后端 instancesvc.MinBootVolumeGB 一致。 */
 const MIN_BOOT_GB = 50
@@ -32,7 +37,7 @@ const images = ref<ImageDTO[]>([])
 
 const imageId = ref('')
 const sizeGb = ref(Math.max(props.instance.bootGb || 0, MIN_BOOT_GB))
-const preserveOld = ref(true)
+const preserveOld = ref(false)
 const sshKey = ref('')
 const cloudInit = ref('')
 
@@ -46,6 +51,9 @@ watch(() => props.instance.id, () => {
   images.value = []
   imageId.value = ''
   sizeGb.value = Math.max(props.instance.bootGb || 0, MIN_BOOT_GB)
+  preserveOld.value = false
+  looseVolumes.value = []
+  looseError.value = ''
   sshKey.value = ''
   cloudInit.value = ''
   osFilter.value = ''
@@ -77,6 +85,63 @@ async function loadImages() {
 function toggle() {
   open.value = !open.value
   if (open.value && images.value.length === 0) void loadImages()
+  if (open.value) void loadLooseVolumes()
+}
+
+/* ---------- 未挂载的旧引导卷 ---------- */
+
+/** 本区域里没挂在任何实例上的引导卷：以前重装时保留下来的旧盘多半在这里。 */
+const looseVolumes = ref<ResourceVolumeDTO[]>([])
+const looseError = ref('')
+const deleting = ref('')
+
+const looseGb = computed(() => looseVolumes.value.reduce((n, v) => n + v.sizeInGbs, 0))
+
+/** refresh 为 true 时绕过后端 2 分钟的资源缓存——刚换完盘时缓存里还是旧状态。 */
+async function loadLooseVolumes(refresh = false): Promise<ResourceVolumeDTO[]> {
+  const { id: key, accountId, region } = props.instance
+  looseError.value = ''
+  try {
+    const res = await accountsApi.resources(accountId, region, refresh)
+    if (key !== props.instance.id) return []
+    looseVolumes.value = (res.volumes ?? []).filter(v =>
+      v.kind === 'boot' && v.region === region &&
+      v.attachedTo.length === 0 && v.lifecycleState === 'AVAILABLE')
+  } catch (err) {
+    if (key !== props.instance.id) return []
+    looseVolumes.value = []
+    looseError.value = err instanceof Error ? err.message : String(err)
+  }
+  return looseVolumes.value
+}
+
+/** 删卷：L3，回传卷名，与资源清单页同一条接口。服务端会再确认卷没挂着。 */
+function deleteLoose(v: ResourceVolumeDTO) {
+  const name = v.displayName || v.id
+  const kind = t.resources.bootVolume
+  const accountId = props.instance.accountId
+  ask({
+    level: 3,
+    title: t.resources.deleteVolTitle(kind, name),
+    body: t.resources.deleteVolBody,
+    noun: name, nounLabel: t.resources.volName,
+    losses: [t.resources.volLoss(kind, name, v.sizeInGbs)],
+    okLabel: t.resources.deletePermanently,
+    onConfirm: async () => {
+      deleting.value = v.id
+      try {
+        const { notice } = await accountsApi.deleteVolume(accountId, v.id, v.region, 'boot', name)
+        looseVolumes.value = looseVolumes.value.filter(x => x.id !== v.id)
+        toast({ tone: 'success', title: t.resources.volDeleted(kind, name), body: notice || undefined })
+        // 额度条读的是账号上的 blockUsed，删完顺手刷新。
+        void loadAccounts().catch(() => undefined)
+      } catch (err) {
+        toastError(t.resources.failed(t.resources.deleteVol), err)
+      } finally {
+        deleting.value = ''
+      }
+    }
+  })
 }
 
 /** 去掉镜像名末尾的构建日期，同一版本只留最新一次构建。 */
@@ -107,6 +172,26 @@ const imageLabel = (im: ImageDTO) => im.displayName || `${im.operatingSystem} ${
 const sizeValid = computed(() => Number.isInteger(sizeGb.value) && sizeGb.value >= MIN_BOOT_GB)
 const canSubmit = computed(() => stable.value && !!imageId.value && sizeValid.value && !submitting.value)
 
+/**
+ * 替换后块存储总用量（GB）。保留旧盘时旧盘继续占着，新盘再加上去；
+ * 不保留时只是把旧盘换成新盘。blockUsed 读不到时为 0，宁可不报也不乱报。
+ */
+const projectedBlockGb = computed(() => {
+  const used = props.account.quota.blockUsed
+  if (!used) return 0
+  return preserveOld.value ? used + sizeGb.value : used - (props.instance.bootGb || 0) + sizeGb.value
+})
+
+/** 保留旧盘会让总量超出永久免费额度时，说清楚超多少、什么后果。 */
+const overFreeNote = computed(() => {
+  const total = projectedBlockGb.value
+  const over = total - ALWAYS_FREE.blockGB
+  if (!preserveOld.value || over <= 0) return ''
+  return props.account.tier === 'trial'
+    ? t.bootVol.replaceOverFreeTrial(total, ALWAYS_FREE.blockGB, over)
+    : t.bootVol.replaceOverFreePaid(total, ALWAYS_FREE.blockGB, over)
+})
+
 const checks = computed(() => {
   const items: { tone: 'ok' | 'warn' | 'info' | 'fail'; text: string }[] = []
   if (!stable.value) {
@@ -115,9 +200,13 @@ const checks = computed(() => {
     items.push({ tone: 'warn', text: t.bootVol.replaceRunning })
   }
   items.push({ tone: 'warn', text: t.bootVol.replaceFresh })
-  items.push(preserveOld.value
-    ? { tone: 'info', text: t.bootVol.replaceKeepOld(ALWAYS_FREE.blockGB) }
-    : { tone: 'warn', text: t.bootVol.replaceDeleteOld })
+  if (!preserveOld.value) {
+    items.push({ tone: 'warn', text: t.bootVol.replaceDeleteOld })
+  } else if (overFreeNote.value) {
+    items.push({ tone: 'warn', text: overFreeNote.value })
+  } else {
+    items.push({ tone: 'info', text: t.bootVol.replaceKeepOld(ALWAYS_FREE.blockGB) })
+  }
   items.push({ tone: 'info', text: t.bootVol.replaceKeeps })
   return items
 })
@@ -148,7 +237,21 @@ function submit() {
           cloudInit: cloudInit.value.trim() || undefined,
           confirm: name
         })
-        trackJob(job)
+        const kept = preserveOld.value
+        trackJob(job, {
+          onSuccess: done => {
+            toast({ tone: 'success', title: t.store.jobDone(done.title), body: done.summary })
+            void loadAccounts().catch(() => undefined)
+            // 保留了旧盘的话，换完马上把未挂载的盘列出来，提醒清理。
+            if (kept) {
+              void loadLooseVolumes(true).then(list => {
+                if (!list.length) return
+                const gb = list.reduce((n, v) => n + v.sizeInGbs, 0)
+                toast({ tone: 'warning', title: t.bootVol.replaceDoneLoose(name, list.length, gb) }, 12000)
+              })
+            }
+          }
+        })
         open.value = false
       } catch (err) {
         toastError(t.bootVol.replaceFailed, err)
@@ -227,6 +330,25 @@ function submit() {
         </div>
       </div>
     </template>
+
+    <div v-if="looseError" class="pad loose">
+      <CheckList :items="[{ tone: 'fail', text: t.bootVol.looseFailed(looseError) }]" />
+    </div>
+    <div v-else-if="looseVolumes.length" class="loose">
+      <div class="pad">
+        <CheckList :items="[{ tone: 'warn', text: t.bootVol.looseTitle(looseVolumes.length, looseGb) }]" />
+        <p class="hint">{{ t.bootVol.looseSub }}</p>
+      </div>
+      <div v-for="v in looseVolumes" :key="v.id" class="vol">
+        <span class="opt__text">
+          <span class="opt__title">{{ v.displayName || v.id }}</span>
+          <span class="opt__sub">{{ t.bootVol.looseItem(v.sizeInGbs, dateText(v.timeCreated)) }}</span>
+        </span>
+        <button class="btn btn--xs btn--danger" :disabled="!!deleting" @click="deleteLoose(v)">
+          {{ deleting === v.id ? t.common.submitting : t.common.delete }}
+        </button>
+      </div>
+    </div>
   </SectionCard>
 </template>
 
@@ -263,4 +385,9 @@ function submit() {
 .hint { margin: 0; font-size: 11px; color: var(--text-tertiary); line-height: 16px; }
 .hint--bad { color: var(--danger); }
 .actions { display: flex; gap: 8px; }
+.loose { border-top: 1px solid var(--border-subtle); }
+.vol {
+  display: flex; align-items: center; gap: 11px; padding: 10px 16px;
+  border-top: 1px solid var(--border-subtle);
+}
 </style>
