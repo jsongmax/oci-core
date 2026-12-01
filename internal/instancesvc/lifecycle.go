@@ -247,9 +247,17 @@ func (s *Service) ReplaceBootVolume(ctx context.Context, instanceID string, req 
 		return nil, i18n.Err("inst.replace_transitional", cached.LifecycleState)
 	}
 
-	client, _, err := s.conns.ForID(ctx, cached.AccountID)
+	client, acc, err := s.conns.ForID(ctx, cached.AccountID)
 	if err != nil {
 		return nil, err
+	}
+
+	// Oracle 只能替换「挂着的」引导卷。引导卷被分离（或分离后删掉）的实例
+	// 直接提交只会换来一句 InvalidParameter，这里先查一次挂载关系，说清楚该怎么办。
+	// 查询本身失败时不拦，交给 Oracle 判定。
+	if atts, err := client.ListBootVolumeAttachments(ctx, cached.Region,
+		acc.CompartmentOCID, cached.AvailabilityDomain, cached.ID); err == nil && !hasAttachedBoot(atts) {
+		return nil, i18n.Err("inst.replace_no_boot")
 	}
 
 	preserve := req.PreserveOld
@@ -285,6 +293,7 @@ func (s *Service) ReplaceBootVolume(ctx context.Context, instanceID string, req 
 
 	updated, err := client.UpdateInstance(ctx, cached.Region, instanceID, update)
 	if err != nil {
+		err = explainReplaceError(err, req.BootVolumeGB)
 		s.recordFailure(ctx, instanceID, err)
 		return nil, err
 	}
@@ -308,6 +317,38 @@ func (s *Service) ReplaceBootVolume(ctx context.Context, instanceID string, req 
 		AccountID: cached.AccountID, State: cached.LifecycleState,
 	})
 	return s.st.GetInstance(ctx, instanceID)
+}
+
+// hasAttachedBoot 判断挂载关系里是否有一条处于已挂载状态。
+func hasAttachedBoot(atts []ociclient.BootVolumeAttachment) bool {
+	for _, a := range atts {
+		if a.LifecycleState == "ATTACHED" || a.LifecycleState == "ATTACHING" {
+			return true
+		}
+	}
+	return false
+}
+
+// explainReplaceError 给替换引导卷最常见的两种失败加上中文说明，原始错误码仍保留在后面。
+//
+//   - 配额：Oracle 先按新镜像建好新盘、换上之后才删旧盘，即使不保留旧盘，
+//     替换期间也要多出一块新盘的空余额度。免费号 200 GB 用满时一定会撞上。
+//   - 没有挂载的引导卷：预检查询失败或并发分离时，Oracle 自己报出来的。
+func explainReplaceError(err error, newGB int64) error {
+	apiErr, ok := ociclient.AsAPIError(err)
+	if !ok {
+		return err
+	}
+	if apiErr.Class == ociclient.ClassQuotaExceeded {
+		if newGB <= 0 {
+			newGB = MinBootVolumeGB
+		}
+		return i18n.Wrap(err, "inst.replace_quota", newGB)
+	}
+	if strings.Contains(apiErr.Message, "does not have a boot volume attachment") {
+		return i18n.Wrap(err, "inst.replace_no_boot")
+	}
+	return err
 }
 
 // RefreshBootVolume 重新读取实例当前挂着的引导卷并写回缓存，不管缓存里是否已有值。

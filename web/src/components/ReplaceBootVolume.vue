@@ -22,7 +22,8 @@ import { ALWAYS_FREE } from '@/lib/freetier'
 import { LIFECYCLE } from '@/lib/lifecycle'
 import { dateText } from '@/lib/adapt'
 
-const props = defineProps<{ instance: Instance; account: Account }>()
+/** detached：引导卷已分离（或分离后删掉了）。Oracle 只能替换挂着的引导卷。 */
+const props = defineProps<{ instance: Instance; account: Account; detached?: boolean }>()
 
 const { ask, toast, toastError, trackJob, loadAccounts } = useStore()
 
@@ -170,7 +171,22 @@ const selected = computed(() => images.value.find(i => i.id === imageId.value))
 const imageLabel = (im: ImageDTO) => im.displayName || `${im.operatingSystem} ${im.operatingSystemVersion}`
 
 const sizeValid = computed(() => Number.isInteger(sizeGb.value) && sizeGb.value >= MIN_BOOT_GB)
-const canSubmit = computed(() => stable.value && !!imageId.value && sizeValid.value && !submitting.value)
+/**
+ * 块存储还剩多少额度（GB）。读不到或不设上限时为 null，不拦。
+ *
+ * 不管保不保留旧盘都要看：Oracle 先建好新盘、换上后才删旧盘，
+ * 替换那一刻新旧两块同时存在，空余额度必须放得下整块新盘。
+ */
+const blockRoom = computed(() => {
+  const q = props.account.quota
+  if (q.unlimited.block || !q.blockLimit) return null
+  return Math.max(0, q.blockLimit - q.blockUsed)
+})
+const noRoom = computed(() => blockRoom.value !== null && sizeGb.value > blockRoom.value)
+
+const canSubmit = computed(() =>
+  stable.value && !props.detached && !noRoom.value &&
+  !!imageId.value && sizeValid.value && !submitting.value)
 
 /**
  * 替换后块存储总用量（GB）。保留旧盘时旧盘继续占着，新盘再加上去；
@@ -194,6 +210,10 @@ const overFreeNote = computed(() => {
 
 const checks = computed(() => {
   const items: { tone: 'ok' | 'warn' | 'info' | 'fail'; text: string }[] = []
+  if (props.detached) items.push({ tone: 'fail', text: t.bootVol.replaceDetached })
+  if (noRoom.value && blockRoom.value !== null) {
+    items.push({ tone: 'fail', text: t.bootVol.replaceNoRoom(sizeGb.value, blockRoom.value, sizeGb.value - blockRoom.value) })
+  }
   if (!stable.value) {
     items.push({ tone: 'fail', text: t.bootVol.replaceTransitional(LIFECYCLE[props.instance.state].label) })
   } else if (props.instance.state === 'RUNNING') {

@@ -71,6 +71,9 @@ const zh = {
   replaceDoneLoose: (name: string, n: number, gb: number) =>
     `${name} 已换好新系统。本区域还有 ${n} 块未挂载的引导卷（共 ${gb} GB）占着额度，可在「替换引导卷」卡片里清理。`,
   replaceDeleteOld: '旧引导卷会被删除，上面的数据无法恢复。',
+  replaceDetached: '这台实例当前没有挂载引导卷，无法替换——Oracle 只能替换已挂载的引导卷。先在下方「救援模式」里给它挂上一块引导卷；没有现成的盘，可以在同可用域用同架构的临时实例装好系统，终止时保留引导卷，再挂到这台上。',
+  replaceNoRoom: (need: number, room: number, short: number) =>
+    `块存储剩余额度只有 ${room} GB，放不下 ${need} GB 的新盘，还差 ${short} GB。Oracle 会先建好新盘再删旧盘，所以即使不保留旧盘，也得先空出这块新盘的额度：删掉下方未挂载的卷，或把容量调小。`,
   replaceKeeps: '实例 OCID 与 A1 容量都保留；临时公网 IP 一般不变。',
   lossSystem: '当前系统盘上的系统与数据（新盘是全新安装）',
   lossOldVolume: '旧引导卷本身（会被删除，无法恢复）',
@@ -150,6 +153,9 @@ const en: typeof zh = {
   replaceDoneLoose: (name: string, n: number, gb: number) =>
     `${name} is on the new OS. ${n} unattached boot volume${n === 1 ? '' : 's'} (${gb} GB) in this region still use storage — clean them up in the Replace boot volume card.`,
   replaceDeleteOld: 'The old boot volume will be deleted, and its data can\'t be recovered.',
+  replaceDetached: 'This instance has no attached boot volume, so it can\'t be replaced — Oracle only replaces an attached one. Attach a boot volume in Rescue mode below first. If you have none, launch a temporary instance with the same architecture in the same AD, terminate it keeping its boot volume, then attach that here.',
+  replaceNoRoom: (need: number, room: number, short: number) =>
+    `Only ${room} GB of block storage is left — not enough for the ${need} GB new disk (${short} GB short). Oracle creates the new disk before deleting the old one, so you need room for it even if the old disk isn't kept: delete unattached volumes below or choose a smaller size.`,
   replaceKeeps: 'The instance OCID and A1 capacity are kept; the ephemeral public IP usually stays the same.',
   lossSystem: 'The OS and data on the current system disk (the new disk is a clean install)',
   lossOldVolume: 'The old boot volume itself (deleted, can\'t be recovered)',
