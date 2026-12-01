@@ -158,6 +158,73 @@ func TestChangePublicIPSecondaryReserved(t *testing.T) {
 	}
 }
 
+func TestChangePublicIPSecondaryReservedWaitsForQuotaAfterDelete(t *testing.T) {
+	prevInterval := changeIPRetryInterval
+	changeIPRetryInterval = time.Millisecond
+	t.Cleanup(func() { changeIPRetryInterval = prevInterval })
+
+	const quotaError = `{"code":"LimitExceeded","message":"The following service limits were exceeded: reserved-public-ip-count."}`
+	var order []string
+	var boundAttempts int
+	client := newMockOCIClient(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/privateIps"):
+			_, _ = w.Write([]byte(`[{"id":"priv-2","ipAddress":"10.0.0.12","isPrimary":false}]`))
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/publicIps/actions/getByPrivateIpId"):
+			_, _ = w.Write([]byte(`{"id":"pub-old","ipAddress":"192.0.2.1","lifetime":"RESERVED","displayName":"secondary","privateIpId":"priv-2"}`))
+		case r.Method == http.MethodDelete && strings.HasSuffix(r.URL.Path, "/publicIps/pub-old"):
+			order = append(order, "delete-old")
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/publicIps"):
+			var body map[string]string
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if body["lifetime"] != ociclient.PublicIPReserved || body["displayName"] != "secondary" {
+				t.Errorf("新预留 IP 参数不符: %+v", body)
+			}
+			if body["privateIpId"] == "" {
+				order = append(order, "create-unbound")
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(quotaError))
+				return
+			}
+			order = append(order, "create-bound")
+			if body["privateIpId"] != "priv-2" {
+				t.Errorf("新预留 IP 应绑定同一私网 IP: %+v", body)
+			}
+			boundAttempts++
+			switch boundAttempts {
+			case 1, 2:
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(quotaError))
+			case 3:
+				w.WriteHeader(http.StatusConflict)
+				_, _ = w.Write([]byte(`{"code":"Conflict","message":"old public IP still releasing"}`))
+			default:
+				_, _ = w.Write([]byte(`{"id":"pub-new","ipAddress":"192.0.2.2","lifetime":"RESERVED","privateIpId":"priv-2"}`))
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	})
+
+	res, err := ChangePublicIP(t.Context(), client, "ap-chuncheon-1", "vnic-1", "comp-1", ChangePublicIPOptions{
+		PrivateIPID:   "priv-2",
+		AllowReserved: true,
+		ConfirmIP:     "192.0.2.1",
+	})
+	if err != nil {
+		t.Fatalf("配额恢复后应成功更换预留 IP: %v，调用顺序: %v", err, order)
+	}
+	const wantOrder = "create-unbound,delete-old,create-bound,create-bound,create-bound,create-bound"
+	if got := strings.Join(order, ","); got != wantOrder {
+		t.Errorf("调用顺序 = %q，期望 %q", got, wantOrder)
+	}
+	if res.OldIP != "192.0.2.1" || res.NewIP != "192.0.2.2" || res.Lifetime != ociclient.PublicIPReserved || res.IsPrimary || res.PrivateIP != "10.0.0.12" {
+		t.Errorf("更换结果不符: %+v", res)
+	}
+}
+
 func TestChangePublicIPReservedRollbackAndNoRetryOnBadRequest(t *testing.T) {
 	prevInterval := changeIPRetryInterval
 	changeIPRetryInterval = 5 * time.Millisecond
