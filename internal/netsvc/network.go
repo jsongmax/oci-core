@@ -234,21 +234,26 @@ func isConflictErr(err error) bool {
 	return ok && (apiErr.Class == ociclient.ClassConflict || apiErr.StatusCode == http.StatusConflict)
 }
 
-// retryOnConflict 仅在 OCI 返回 409 Conflict 时按短间隔重试，避免对 400/404/QuotaExceeded 等必然失败的错误白等。
-func retryOnConflict(ctx context.Context, timeout time.Duration, fn func() error) error {
+func isQuotaExceeded(err error) bool {
+	apiErr, ok := ociclient.AsAPIError(err)
+	return ok && apiErr.Class == ociclient.ClassQuotaExceeded
+}
+
+// retryIPMutation 按短间隔重试由当前公网 IP 操作判定为暂时性的错误。
+func retryIPMutation(ctx context.Context, timeout time.Duration, retryable func(error) bool, fn func() error) error {
 	deadline := time.Now().Add(timeout)
 	for {
 		err := fn()
-		if err == nil {
-			return nil
-		}
-		if !isConflictErr(err) || time.Now().After(deadline) {
+		if err == nil || !retryable(err) || time.Until(deadline) <= changeIPRetryInterval {
 			return err
 		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-time.After(changeIPRetryInterval):
+		}
+		if time.Now().After(deadline) {
+			return err
 		}
 	}
 }
@@ -347,7 +352,7 @@ func rollbackRebindReserved(ctx context.Context, client *ociclient.Client, regio
 	defer cancel()
 	privID := privateIPID
 	var updated *ociclient.PublicIP
-	err := retryOnConflict(rbCtx, 15*time.Second, func() error {
+	err := retryIPMutation(rbCtx, 15*time.Second, isConflictErr, func() error {
 		var callErr error
 		updated, callErr = client.UpdatePublicIP(rbCtx, region, publicIPID, ociclient.UpdatePublicIPRequest{PrivateIPID: &privID})
 		return callErr
@@ -425,7 +430,7 @@ func ChangePublicIP(ctx context.Context, client *ociclient.Client, region, vnicI
 			}
 			privID := target.ID
 			var bound *ociclient.PublicIP
-			bindErr := retryOnConflict(ctx, 45*time.Second, func() error {
+			bindErr := retryIPMutation(ctx, 45*time.Second, isConflictErr, func() error {
 				var callErr error
 				bound, callErr = client.UpdatePublicIP(ctx, region, newPub.ID, ociclient.UpdatePublicIPRequest{PrivateIPID: &privID})
 				return callErr
@@ -440,7 +445,7 @@ func ChangePublicIP(ctx context.Context, client *ociclient.Client, region, vnicI
 				cleanCancel()
 				return nil, i18n.Wrap(bindErr, "net.bind_ip_failed")
 			}
-			if delErr := retryOnConflict(ctx, 30*time.Second, func() error {
+			if delErr := retryIPMutation(ctx, 30*time.Second, isConflictErr, func() error {
 				return client.DeletePublicIP(ctx, region, existing.ID)
 			}); delErr != nil {
 				return nil, i18n.Wrap(delErr, "net.release_ip_failed")
@@ -456,8 +461,7 @@ func ChangePublicIP(ctx context.Context, client *ociclient.Client, region, vnicI
 
 		// 仅在预留 IP 配额刚好打满（QuotaExceeded）时回退到先删旧再建新；
 		// 其余错误立刻中止，不触碰原有预留 IP。
-		apiErr, isAPI := ociclient.AsAPIError(createErr)
-		if !isAPI || apiErr.Class != ociclient.ClassQuotaExceeded {
+		if !isQuotaExceeded(createErr) {
 			return nil, i18n.Wrap(createErr, "net.new_ip_failed")
 		}
 		if err := client.DeletePublicIP(ctx, region, existing.ID); err != nil {
@@ -482,14 +486,19 @@ func ChangePublicIP(ctx context.Context, client *ociclient.Client, region, vnicI
 		return callErr
 	}
 	if existing != nil {
-		// 删除是异步的，紧接着申请新 IP 有几率撞上 409 Conflict，仅对 409 重试。
-		if err := retryOnConflict(ctx, 45*time.Second, createFn); err != nil {
-			return nil, i18n.Wrap(err, "net.new_ip_failed")
+		retryable := isConflictErr
+		if existing.Lifetime == ociclient.PublicIPReserved {
+			// 删旧后，私网 IP 的绑定状态与区域预留公网 IP 配额可能还没释放。
+			retryable = func(err error) bool {
+				return isConflictErr(err) || isQuotaExceeded(err)
+			}
 		}
+		err = retryIPMutation(ctx, 45*time.Second, retryable, createFn)
 	} else {
-		if err := createFn(); err != nil {
-			return nil, i18n.Wrap(err, "net.new_ip_failed")
-		}
+		err = createFn()
+	}
+	if err != nil {
+		return nil, i18n.Wrap(err, "net.new_ip_failed")
 	}
 
 	result.NewIP = created.IPAddress
@@ -613,7 +622,7 @@ func BindReservedIP(ctx context.Context, client *ociclient.Client, region, vnicI
 		return callErr
 	}
 	if existing != nil {
-		err = retryOnConflict(ctx, 45*time.Second, bindFn)
+		err = retryIPMutation(ctx, 45*time.Second, isConflictErr, bindFn)
 	} else {
 		err = bindFn()
 	}
@@ -751,7 +760,7 @@ func SwitchToEphemeralIP(ctx context.Context, client *ociclient.Client, region, 
 		return callErr
 	}
 	if existing != nil {
-		err = retryOnConflict(ctx, 45*time.Second, createFn)
+		err = retryIPMutation(ctx, 45*time.Second, isConflictErr, createFn)
 	} else {
 		err = createFn()
 	}
@@ -856,7 +865,7 @@ func DeleteSecondaryPrivateIP(ctx context.Context, client *ociclient.Client, reg
 		return client.DeletePrivateIP(ctx, region, target.ID)
 	}
 	if existing != nil {
-		err = retryOnConflict(ctx, 20*time.Second, deleteFn)
+		err = retryIPMutation(ctx, 20*time.Second, isConflictErr, deleteFn)
 	} else {
 		err = deleteFn()
 	}
