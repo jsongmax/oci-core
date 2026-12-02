@@ -31,6 +31,7 @@ type harness struct {
 	srv    *httptest.Server
 	client *http.Client
 	store  *store.Store
+	api    *Server
 	// bus 留给 SSE 测试：要验证推流是活的，就得能从外面推一条事件进去。
 	bus *instancesvc.Bus
 }
@@ -69,7 +70,7 @@ func newHarness(t *testing.T) *harness {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &harness{t: t, srv: srv, store: st, client: &http.Client{Jar: jar}, bus: bus}
+	return &harness{t: t, srv: srv, store: st, api: api, client: &http.Client{Jar: jar}, bus: bus}
 }
 
 // do 发起请求并自动带上 CSRF 头。withCSRF 为 false 时用于测试防护本身。
@@ -337,6 +338,51 @@ func TestDeleteAccountRequiresConfirmation(t *testing.T) {
 	resp = h.get("/api/accounts/" + id)
 	expectStatus(t, resp, http.StatusNotFound)
 	resp.Body.Close()
+}
+
+// 更新账号后缓存的 OCI 客户端必须失效，哪怕更新发生在同一秒内。
+//
+// Factory 只按秒精度的 updated_at 判缓存失效（store.nowUnix 是 Unix 秒）。
+// 以前 handleUpdateAccount 只在换私钥时调 Invalidate：同一秒内先建好
+// 客户端、再改 UserOCID（不换私钥），updated_at 不变，面板会继续拿旧
+// 身份去签请求，直到下一次跨秒的更新才恢复——表现为"明明改对了还是 401"。
+// 注意这个测试依赖"建缓存与 PATCH 落在同一秒"：两者在毫秒内先后发生，
+// 正常情况下必然同秒；若恰好跨过整秒边界，测试会直接通过（不覆盖该场景，
+// 但不会误报）。
+func TestUpdateAccountInvalidatesCachedClient(t *testing.T) {
+	h := newHarness(t)
+	h.setupAndLogin()
+
+	acc, err := h.store.CreateAccount(t.Context(), storeTestAccount(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 建一次客户端，让它进缓存。
+	cached, err := h.api.conns.For(t.Context(), acc)
+	if err != nil {
+		t.Fatalf("建客户端失败: %v", err)
+	}
+	if cached.UserOCID() != acc.UserOCID {
+		t.Fatalf("缓存的客户端身份 = %q，期望 %q", cached.UserOCID(), acc.UserOCID)
+	}
+
+	newUser := "ocid1.user.oc1..aaaaanewuser"
+	resp := h.do("PATCH", "/api/accounts/"+acc.ID, map[string]any{"userOcid": newUser}, true)
+	expectStatus(t, resp, http.StatusOK)
+	resp.Body.Close()
+
+	refreshed, err := h.store.GetAccount(t.Context(), acc.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	after, err := h.api.conns.For(t.Context(), refreshed)
+	if err != nil {
+		t.Fatalf("更新后取客户端失败: %v", err)
+	}
+	if after.UserOCID() != newUser {
+		t.Errorf("更新账号后客户端仍用旧身份 %q，期望 %q（同一秒内的更新丢了缓存失效）",
+			after.UserOCID(), newUser)
+	}
 }
 
 func TestCreateAccountRejectsBadKey(t *testing.T) {

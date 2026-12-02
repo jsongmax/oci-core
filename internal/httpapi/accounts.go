@@ -165,9 +165,14 @@ func (s *Server) handleUpdateAccount(w http.ResponseWriter, r *http.Request) {
 	action := "account_update"
 	if req.PrivateKeyPem != nil {
 		action = "account_rotate_key"
-		// 缓存按 updated_at 失效，但它只精确到秒；同一秒内的两次更新会让旧私钥继续生效。
-		s.conns.Invalidate(acc.ID)
 	}
+	// 账号的任何更新都可能影响已缓存的客户端：凭据（UserOCID/私钥）、
+	// 默认区域、代理出口都 baked 进 Client，而缓存只按秒精度的
+	// updated_at 判失效（见 ociconn.Factory.For）。同一秒内建好缓存又
+	// 改了账号，updated_at 不变，旧客户端会一直沿用下去——以前只在
+	// 换私钥时清缓存，改 UserOCID、默认区域或代理时同样会中招。
+	// 更新成功后一律清掉，下次调用重建客户端（一次 RSA 解析的开销）。
+	s.conns.Invalidate(acc.ID)
 	_ = s.st.Audit(r.Context(), store.AuditEntry{
 		UserID: user.ID, Action: action, AccountID: acc.ID,
 		Target: acc.Alias, IP: s.clientIP(r),
