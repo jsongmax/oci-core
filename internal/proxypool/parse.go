@@ -172,7 +172,9 @@ func splitAuth(raw string) (user, pass, hostPort string, err error) {
 type ParseResult struct {
 	// Line 是原始行号，从 1 开始。
 	Line int `json:"line"`
-	// Raw 是原文，失败时回显给用户对照。成功时做过脱敏。
+	// Raw 是回显给用户对照的行内容。成功与失败的行都只给打码后的版本：
+	// 原文里可能就是代理密码（例如端口填错的那一行），原样回显等于
+	// 把密码铺进 API 响应。
 	Raw    string `json:"raw"`
 	Proxy  Parsed `json:"-"`
 	Error  string `json:"error,omitempty"`
@@ -196,6 +198,10 @@ func ParseBulk(text string) []ParseResult {
 		p, err := ParseLine(line)
 		if err != nil {
 			res.Error = err.Error()
+			// 失败行也要打码再回显：解析失败的那一行里经常就是密码
+			// （例如端口写错的 "host:port:user:pass"），原样放进 Raw
+			// 会经导入接口直接返回给前端。见 maskLine。
+			res.Raw = maskLine(trimmed)
 		} else {
 			res.Proxy = p
 			res.Masked = p.Masked()
@@ -205,4 +211,77 @@ func ParseBulk(text string) []ParseResult {
 		out = append(out, res)
 	}
 	return out
+}
+
+// maskLine 把一行代理里可能含有的密码打码，用于解析失败行的回显。
+//
+// 成功行走 Parsed.Masked()；失败行解析不出来，只能按代理的几种常见写法
+// 尽力遮住密码：
+//
+//   - user:pass@host / scheme://user:pass@host：遮住 @ 之前、第一个冒号之后的部分
+//     （密码本身可能含 @，所以按最后一个 @ 拆分）。
+//   - host:port:user:pass：遮住第四段及之后的部分。
+//   - [IPv6]:port:user:pass：遮住 ] 之后的最后一段。
+//
+// 遮不住的形状保持原样——那种形状里按上述写法放不进密码
+// （例如只有 host:port 两段，或纯文字的坏行）。
+func maskLine(line string) string {
+	raw, label := splitTrailingComment(strings.TrimSpace(line))
+	masked := maskCredentials(raw)
+	if label != "" {
+		return masked + " " + label
+	}
+	return masked
+}
+
+// splitTrailingComment 仅把“前面有空白且其后不含 @”的 # 视为行尾备注。
+// 这样密码本身含 #（例如 http://alice:my#secret@1.2.3.4:8080 或
+// 1.2.3.4:99999:alice:my#secret）时，不会把密码后半段当成注释原样回显。
+func splitTrailingComment(raw string) (body, label string) {
+	for i := 0; i < len(raw); i++ {
+		if raw[i] == '#' && i > 0 && (raw[i-1] == ' ' || raw[i-1] == '\t') {
+			tail := raw[i:]
+			if !strings.Contains(tail, "@") {
+				return strings.TrimSpace(raw[:i]), tail
+			}
+		}
+	}
+	return raw, ""
+}
+
+func maskCredentials(raw string) string {
+	// 含 @ 的写法：密码在最后一个 @ 之前、userinfo 里第一个冒号之后。
+	if i := strings.LastIndex(raw, "@"); i >= 0 {
+		head, tail := raw[:i], raw[i+1:]
+		prefix, userinfo := "", head
+		if j := strings.Index(head, "://"); j >= 0 {
+			prefix, userinfo = head[:j+3], head[j+3:]
+		}
+		if j := strings.Index(userinfo, ":"); j >= 0 {
+			return prefix + userinfo[:j+1] + "****@" + tail
+		}
+		return raw
+	}
+	// IPv6 字面量：密码只能在 ] 之后的 host:port:user:pass 段里，
+	// 是冒号拆分后的第 4 段（第 1 段是 ] 后面的空串）。
+	if strings.HasPrefix(raw, "[") {
+		if j := strings.Index(raw, "]"); j >= 0 {
+			parts := strings.Split(raw[j+1:], ":")
+			if len(parts) >= 4 {
+				return raw[:j+1] + strings.Join(parts[:3], ":") + ":****"
+			}
+		}
+		return raw
+	}
+	// 不含 @ 的写法：四段即 host:port:user:pass，更多段时第四段起都算密码区。
+	parts := strings.Split(raw, ":")
+	switch {
+	case len(parts) == 4:
+		parts[3] = "****"
+		return strings.Join(parts, ":")
+	case len(parts) > 4:
+		return strings.Join(parts[:3], ":") + ":****"
+	default:
+		return raw
+	}
 }

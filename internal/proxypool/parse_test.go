@@ -154,6 +154,42 @@ func TestParseBulkDoesNotEchoPassword(t *testing.T) {
 	}
 }
 
+// TestParseBulkFailedRowsDoNotEchoPassword 失败行也不能回显密码。
+//
+// 成功行在 TestParseBulkDoesNotEchoPassword 里已经盖住，但失败行走的是
+// 另一条路：ParseBulk 曾把原文直接放进 Raw，导入接口又把它抄进
+// Masked 字段返回给前端。端口填错、协议写错的行里照样带着密码，
+// 例如 "1.2.3.4:99999:alice:s3cret"。
+func TestParseBulkFailedRowsDoNotEchoPassword(t *testing.T) {
+	lines := []string{
+		"1.2.3.4:99999:alice:s3cret",          // 端口非法
+		"1.2.3.4:8080:alice:s3cret:extra",     // 段数不对
+		"http://alice:s3cret@1.2.3.4:badport", // 端口非法
+		"ftp://alice:s3cret@1.2.3.4:8080",     // 协议不支持
+		"alice:s3cret@1.2.3.4:99999",          // 端口非法
+		"[::1]:8080:alice:s3cret:extra",       // IPv6 段数不对
+		"http://alice:p@ss@1.2.3.4:badport",          // 密码本身含 @
+		"http://alice:my#s3cret@1.2.3.4:8080",        // 密码本身含 #（会触发解析失败）
+		"http://alice:my#s3cret@1.2.3.4:8080 # 香港节点", // 密码含 # 且带备注名
+		"1.2.3.4:99999:alice:my#s3cret",              // 四段格式且密码含 #
+		"1.2.3.4:99999:alice:s3cret # 香港节点",          // 带备注名
+	}
+	for _, line := range lines {
+		got := ParseBulk(line + "\n")
+		if len(got) != 1 {
+			t.Fatalf("%q 应返回 1 条结果，实际 %d 条", line, len(got))
+		}
+		r := got[0]
+		if r.Error == "" {
+			t.Fatalf("%q 本应解析失败", line)
+		}
+		if contains(r.Raw, "s3cret") || contains(r.Raw, "p@ss") ||
+			contains(r.Masked, "s3cret") || contains(r.Masked, "p@ss") {
+			t.Errorf("失败行回显了密码: line=%q raw=%q masked=%q", line, r.Raw, r.Masked)
+		}
+	}
+}
+
 func contains(s, sub string) bool {
 	return len(sub) > 0 && len(s) >= len(sub) && indexOf(s, sub) >= 0
 }
