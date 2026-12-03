@@ -226,17 +226,27 @@ func ParseBulk(text string) []ParseResult {
 // 遮不住的形状保持原样——那种形状里按上述写法放不进密码
 // （例如只有 host:port 两段，或纯文字的坏行）。
 func maskLine(line string) string {
-	raw := strings.TrimSpace(line)
-	label := ""
-	if i := strings.Index(raw, "#"); i >= 0 {
-		// 行尾注释是备注名，不是密码，原样保留。
-		label, raw = raw[i:], strings.TrimSpace(raw[:i])
-	}
+	raw, label := splitTrailingComment(strings.TrimSpace(line))
 	masked := maskCredentials(raw)
 	if label != "" {
 		return masked + " " + label
 	}
 	return masked
+}
+
+// splitTrailingComment 仅把“前面有空白且其后不含 @”的 # 视为行尾备注。
+// 这样密码本身含 #（例如 http://alice:my#secret@1.2.3.4:8080 或
+// 1.2.3.4:99999:alice:my#secret）时，不会把密码后半段当成注释原样回显。
+func splitTrailingComment(raw string) (body, label string) {
+	for i := 0; i < len(raw); i++ {
+		if raw[i] == '#' && i > 0 && (raw[i-1] == ' ' || raw[i-1] == '\t') {
+			tail := raw[i:]
+			if !strings.Contains(tail, "@") {
+				return strings.TrimSpace(raw[:i]), tail
+			}
+		}
+	}
+	return raw, ""
 }
 
 func maskCredentials(raw string) string {

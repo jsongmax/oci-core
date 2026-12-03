@@ -168,8 +168,11 @@ func TestParseBulkFailedRowsDoNotEchoPassword(t *testing.T) {
 		"ftp://alice:s3cret@1.2.3.4:8080",     // 协议不支持
 		"alice:s3cret@1.2.3.4:99999",          // 端口非法
 		"[::1]:8080:alice:s3cret:extra",       // IPv6 段数不对
-		"http://alice:p@ss@1.2.3.4:badport",   // 密码本身含 @
-		"1.2.3.4:99999:alice:s3cret # 香港节点",   // 带备注名
+		"http://alice:p@ss@1.2.3.4:badport",          // 密码本身含 @
+		"http://alice:my#s3cret@1.2.3.4:8080",        // 密码本身含 #（会触发解析失败）
+		"http://alice:my#s3cret@1.2.3.4:8080 # 香港节点", // 密码含 # 且带备注名
+		"1.2.3.4:99999:alice:my#s3cret",              // 四段格式且密码含 #
+		"1.2.3.4:99999:alice:s3cret # 香港节点",          // 带备注名
 	}
 	for _, line := range lines {
 		got := ParseBulk(line + "\n")
