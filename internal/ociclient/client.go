@@ -3,6 +3,8 @@ package ociclient
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -147,6 +149,13 @@ func (c *Client) Do(ctx context.Context, req Request, out any) (*Response, error
 		}
 	}
 
+	// 会改动资源的调用带上幂等标识：见 newRetryToken 的说明。
+	// 只读调用天生可重发，不需要它。
+	var retryToken string
+	if methodHasBody(req.Method) {
+		retryToken = newRetryToken()
+	}
+
 	// 走绝对地址的端点（Identity Domains）不参与区域拼接。
 	if req.BaseURL != "" {
 		base, err := oracleBaseURL(req.BaseURL)
@@ -157,7 +166,7 @@ func (c *Client) Do(ctx context.Context, req Request, out any) (*Response, error
 		if len(req.Query) > 0 {
 			target += "?" + req.Query.Encode()
 		}
-		return c.doTarget(ctx, req.Method, target, payload, req.NoConflictRetry, out)
+		return c.doTarget(ctx, req.Method, target, payload, req.NoConflictRetry, retryToken, out)
 	}
 
 	region := req.Region
@@ -183,13 +192,37 @@ func (c *Client) Do(ctx context.Context, req Request, out any) (*Response, error
 	if len(req.Query) > 0 {
 		target += "?" + req.Query.Encode()
 	}
-	return c.doTarget(ctx, req.Method, target, payload, req.NoConflictRetry, out)
+	return c.doTarget(ctx, req.Method, target, payload, req.NoConflictRetry, retryToken, out)
+}
+
+// newRetryToken 生成一次逻辑调用的幂等标识（OCI 的 opc-retry-token）。
+//
+// doTarget 会对瞬时错误自动重发，而 POST/PUT/PATCH 不是幂等的：
+// 请求实际到达并成功、响应却在网络上丢了时，原样重发就会把操作再执行
+// 一次——对 LaunchInstance 来说就是第二台实例，对 CreatePublicIP 来说
+// 就是第二个预留 IP。守候任务在"轮次之间"用标签查重兜住了这个风险，
+// 但客户端内部的自动重试发生在同一轮之内，查重根本看不到它。
+//
+// 同一次 Do 里的各次尝试共用同一个 token，OCI 只执行一次；下一次 Do
+// 是新的逻辑调用，必须换 token。16 字节随机数 hex 编码，32 字符，
+// 在 OCI 要求的 1–64 字符内。token 不参与签名——OCI 只要求它出现在
+// 请求头里。
+func newRetryToken() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		// 随机源不可用时退回时间戳：总比静默发出无 token 的重试强。
+		return fmt.Sprintf("ocicore-%d", time.Now().UnixNano())
+	}
+	return hex.EncodeToString(b[:])
 }
 
 // doTarget 对一个已经拼好的完整地址执行请求，带重试与退避。
-func (c *Client) doTarget(ctx context.Context, method, target string, payload []byte, noConflictRetry bool, out any) (*Response, error) {
+//
+// retryToken 为空表示本次调用不需要幂等标识（只读调用）；非空时同一
+// 次逻辑调用的每次尝试都带同一个 token，见 newRetryToken。
+func (c *Client) doTarget(ctx context.Context, method, target string, payload []byte, noConflictRetry bool, retryToken string, out any) (*Response, error) {
 	for attempt := 0; ; attempt++ {
-		resp, err := c.attempt(ctx, method, target, payload, out)
+		resp, err := c.attempt(ctx, method, target, payload, retryToken, out)
 		if err == nil {
 			return resp, nil
 		}
@@ -259,7 +292,7 @@ func isOracleHost(host string) bool {
 
 // attempt 执行单次请求。每次尝试都重新构造并签名——Date 头必须是新鲜的，
 // 陈旧超过 5 分钟的签名会被 OCI 直接拒绝。
-func (c *Client) attempt(ctx context.Context, method, target string, payload []byte, out any) (*Response, error) {
+func (c *Client) attempt(ctx context.Context, method, target string, payload []byte, retryToken string, out any) (*Response, error) {
 	var bodyReader io.Reader
 	if payload != nil {
 		bodyReader = bytes.NewReader(payload)
@@ -271,6 +304,9 @@ func (c *Client) attempt(ctx context.Context, method, target string, payload []b
 	}
 	httpReq.Header.Set("User-Agent", UserAgent)
 	httpReq.Header.Set("Accept", "application/json")
+	if retryToken != "" {
+		httpReq.Header.Set("Opc-Retry-Token", retryToken)
+	}
 
 	if err := c.signer.Sign(httpReq, payload); err != nil {
 		return nil, err
