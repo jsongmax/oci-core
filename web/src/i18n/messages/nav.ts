@@ -12,6 +12,8 @@ const zh = {
     proxies: '代理', notifications: '通知', settings: '设置'
   },
   mainNav: '主导航',
+  openMenu: '打开导航菜单',
+  closeMenu: '关闭导航菜单',
   toLight: '切到 Light',
   toDark: '切到 Dark',
   collapse: '折叠侧栏',
@@ -32,6 +34,8 @@ const en: typeof zh = {
     proxies: 'Proxies', notifications: 'Notifications', settings: 'Settings'
   },
   mainNav: 'Main navigation',
+  openMenu: 'Open navigation menu',
+  closeMenu: 'Close navigation menu',
   toLight: 'Light mode',
   toDark: 'Dark mode',
   collapse: 'Collapse sidebar',

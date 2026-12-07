@@ -128,6 +128,7 @@ watch(() => [active.value, [...state.accountFilter].join(','), [...state.regionF
       <EmptyState v-if="boots.length === 0" :title="t.storagePage.noInstances"
                   :body="t.storagePage.noInstancesBody" />
       <template v-else>
+        <div class="table-scroll"><div class="table-scroll__inner" style="min-width: 840px">
         <div class="head cols-boot">
           <span>{{ t.storagePage.colInstance }}</span><span>{{ t.storagePage.colAccount }}</span><span>{{ t.storagePage.colRegion }}</span><span>{{ t.storagePage.colSize }}</span><span>{{ t.storagePage.colVpu }}</span><span>{{ t.storagePage.colPerf }}</span><span />
         </div>
@@ -146,6 +147,7 @@ watch(() => [active.value, [...state.accountFilter].join(','), [...state.regionF
           </button>
         </div>
         </template>
+        </div></div>
       </template>
     </SectionCard>
 
@@ -156,6 +158,7 @@ watch(() => [active.value, [...state.accountFilter].join(','), [...state.regionF
       <EmptyState v-else-if="blocks.length === 0" :title="t.storagePage.noBlocks"
                   :body="t.storagePage.noBlocksBody" />
       <template v-else>
+        <div class="table-scroll"><div class="table-scroll__inner" style="min-width: 760px">
         <div class="head cols-blk">
           <span>{{ t.storagePage.colName }}</span><span>{{ t.storagePage.colAccount }}</span><span>{{ t.storagePage.colRegion }}</span><span>{{ t.storagePage.colSize }}</span><span>{{ t.storagePage.colVpu }}</span><span>{{ t.storagePage.colState }}</span>
         </div>
@@ -173,6 +176,7 @@ watch(() => [active.value, [...state.accountFilter].join(','), [...state.regionF
           </span>
         </div>
         </template>
+        </div></div>
       </template>
     </SectionCard>
     </Transition>
@@ -180,7 +184,7 @@ watch(() => [active.value, [...state.accountFilter].join(','), [...state.regionF
 </template>
 
 <style scoped>
-.st-actions { display: flex; align-items: center; gap: 10px; }
+.st-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 
 .warn {
   margin: 0 0 12px; padding: 10px 14px; border-radius: var(--radius-md);

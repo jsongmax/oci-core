@@ -45,8 +45,15 @@ async function onCopy() {
 
 <style scoped>
 .toast {
-  position: fixed; right: 24px; bottom: 24px; z-index: 56; width: 356px; padding: 14px 16px;
+  position: fixed; right: 24px; bottom: 24px; z-index: 56; width: 356px; max-width: calc(100vw - 24px);
+  padding: 14px 16px;
   border-radius: var(--radius-lg); border-color: var(--c); box-shadow: var(--shadow-4);
+}
+@media (max-width: 767px) {
+  .toast {
+    left: 12px; right: 12px; width: auto; max-width: none;
+    bottom: calc(14px + env(safe-area-inset-bottom, 0px));
+  }
 }
 
 /*

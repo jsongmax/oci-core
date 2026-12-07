@@ -263,8 +263,16 @@ function askClear() {
 }
 .job__actions { display: flex; gap: 8px; }
 
-@media (max-width: 640px) {
-  .job__bar { margin-left: 16px; }
-  .job__body { padding-left: 16px; }
+@media (max-width: 767px) {
+  .filters {
+    flex-wrap: nowrap; overflow-x: auto; -webkit-overflow-scrolling: touch;
+    scrollbar-width: none; padding-bottom: 2px;
+  }
+  .filters::-webkit-scrollbar { display: none; }
+  .filter { flex: 0 0 auto; white-space: nowrap; height: 34px; }
+  .job__head { padding: 12px 14px; gap: 10px; }
+  .job__bar { margin-left: 14px; margin-right: 14px; }
+  .job__body { padding: 0 14px 14px; }
+  .job__actions { flex-wrap: wrap; }
 }
 </style>

@@ -286,18 +286,20 @@ onMounted(load)
     </SectionCard>
 
     <SectionCard v-if="enabledChannels.length > 0" :title="t.capNotify.ntf.matrixTitle" :note="t.capNotify.ntf.matrixNote" class="mt">
-      <div class="matrix" :style="{ gridTemplateColumns: `1fr repeat(${enabledChannels.length}, 88px)` }">
-        <span />
-        <span v-for="c in enabledChannels" :key="c.id" class="matrix__col">{{ c.name }}</span>
-        <template v-for="e in events" :key="e.key">
-          <span class="matrix__label" :title="e.description">{{ e.label }}</span>
-          <span v-for="c in enabledChannels" :key="c.id" class="matrix__cell">
-            <button class="check" :class="{ 'is-on': subscribed(c, e.key) }"
-                    role="checkbox" :aria-checked="subscribed(c, e.key)"
-                    :aria-label="`${e.label} → ${c.name}`"
-                    @click="toggleSubscription(c, e.key)">✓</button>
-          </span>
-        </template>
+      <div class="table-scroll">
+        <div class="matrix" :style="{ gridTemplateColumns: `minmax(150px, 1fr) repeat(${enabledChannels.length}, 88px)` }">
+          <span />
+          <span v-for="c in enabledChannels" :key="c.id" class="matrix__col">{{ c.name }}</span>
+          <template v-for="e in events" :key="e.key">
+            <span class="matrix__label" :title="e.description">{{ e.label }}</span>
+            <span v-for="c in enabledChannels" :key="c.id" class="matrix__cell">
+              <button class="check" :class="{ 'is-on': subscribed(c, e.key) }"
+                      role="checkbox" :aria-checked="subscribed(c, e.key)"
+                      :aria-label="`${e.label} → ${c.name}`"
+                      @click="toggleSubscription(c, e.key)">✓</button>
+            </span>
+          </template>
+        </div>
       </div>
     </SectionCard>
   </div>
@@ -305,7 +307,7 @@ onMounted(load)
 
 <style scoped>
 .mt { margin-top: 16px; }
-.cards { padding: 16px 20px; display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 14px; }
+.cards { padding: 16px 20px; display: grid; grid-template-columns: repeat(auto-fill, minmax(min(320px, 100%), 1fr)); gap: 14px; }
 .chcard { padding: 16px; border-radius: var(--radius-md); border: 1px solid var(--border-subtle); background: var(--bg-inset); }
 .chcard.is-on { border-color: var(--border-strong); }
 .chcard__head { display: flex; align-items: center; gap: 10px; }
@@ -340,4 +342,12 @@ onMounted(load)
   color: transparent; font-size: 10px; cursor: pointer;
 }
 .check.is-on { background: var(--accent); border-color: var(--accent); color: var(--bg-base); }
+
+@media (max-width: 767px) {
+  .cards { padding: 14px; }
+  .form { padding: 14px; max-width: none; }
+  .form__foot { flex-wrap: wrap; }
+  .matrix { padding: 14px; }
+  .check { width: 24px; height: 24px; font-size: 12px; }
+}
 </style>

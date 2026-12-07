@@ -20,5 +20,10 @@ defineProps<{ title: string; note?: string }>()
   border-bottom: 1px solid var(--border-subtle);
 }
 .sec__title { margin: 0; font-size: 13px; font-weight: 600; }
-.sec__note { flex: 1 1 auto; font-size: 11px; color: var(--text-tertiary); }
+.sec__note { flex: 1 1 auto; min-width: 0; font-size: 11px; color: var(--text-tertiary); }
+
+@media (max-width: 767px) {
+  .sec__head { flex-wrap: wrap; row-gap: 6px; padding: 12px 14px; }
+  .sec__note { flex-basis: auto; }
+}
 </style>

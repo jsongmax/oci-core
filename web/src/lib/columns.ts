@@ -42,6 +42,8 @@ window.addEventListener('resize', () => {
 })
 
 export const viewportWidth = readonly(vw)
+/** 移动端断点（≤767px），与全站 @media (max-width: 767px) 保持同一真相来源 */
+export const isMobile = computed(() => vw.value <= 767)
 
 /* ---------- 持久化 ---------- */
 

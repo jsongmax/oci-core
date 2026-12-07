@@ -424,4 +424,22 @@ async function save() {
   background: var(--bg-surface); display: flex; align-items: center; gap: 10px;
 }
 .foot > span { flex: 1 1 auto; }
+
+@media (max-width: 767px) {
+  .head { padding: 14px 14px 14px 16px; }
+  .head__title { font-size: 17px; line-height: 24px; }
+  .head__close {
+    width: 34px; height: 34px; display: inline-flex; align-items: center; justify-content: center;
+    border-radius: var(--radius-md); font-size: 15px;
+  }
+  .pad { padding: 14px; }
+  .row { flex-wrap: wrap; }
+  .identity { grid-template-columns: 1fr; }
+  .swatches { flex-wrap: wrap; }
+  .foot {
+    padding: 12px 14px calc(12px + env(safe-area-inset-bottom, 0px));
+    flex-wrap: wrap; justify-content: flex-end;
+  }
+  .foot > span { flex-basis: 100%; }
+}
 </style>

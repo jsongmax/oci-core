@@ -435,4 +435,22 @@ const directCount = computed(() => usableAccounts.value.length - boundCount.valu
   .px__label, .px__when { display: none; }
   .asg__cur { display: none; }
 }
+
+@media (max-width: 767px) {
+  .px {
+    height: auto; padding: 12px 14px;
+    flex-wrap: wrap; gap: 8px 10px; align-items: center;
+  }
+  .px__label { display: inline; width: auto; font-weight: 600; }
+  .px__addr { width: 100%; flex-basis: 100%; }
+  .px__lat, .px__bound { width: auto; text-align: left; }
+  .px__spacer { display: none; }
+  .px__err { flex-basis: 100%; max-width: none; white-space: normal; word-break: break-word; }
+  .asg {
+    height: auto; padding: 12px 14px 12px 17px;
+    flex-wrap: wrap; gap: 8px 10px;
+  }
+  .asg__spacer { display: none; }
+  .asg :deep(.sm__trigger) { width: 100%; }
+}
 </style>

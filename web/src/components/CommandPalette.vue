@@ -58,6 +58,7 @@ function goAccount(id: string) {
           <span class="dim-3">⌕</span>
           <input ref="input" v-model="query" class="pal__input" :placeholder="t.ui.palettePlaceholder" />
           <span class="pal__kbd mono">ESC</span>
+          <button type="button" class="pal__close" :aria-label="t.common.close" @click="state.paletteOpen = false">✕</button>
         </div>
         <div class="pal__body">
           <template v-if="instanceHits.length">
@@ -92,26 +93,42 @@ function goAccount(id: string) {
 <style scoped>
 .scrim {
   position: fixed; inset: 0; z-index: 52; display: flex; align-items: flex-start; justify-content: center;
-  padding-top: 13vh; background: var(--scrim); backdrop-filter: blur(3px);
+  padding: 13vh 16px 16px; background: var(--scrim); backdrop-filter: blur(3px);
 }
 .pal {
-  width: 620px; border-radius: var(--radius-xl); border: 1px solid var(--glass-border);
+  width: 620px; max-width: 100%; border-radius: var(--radius-xl); border: 1px solid var(--glass-border);
   background: var(--bg-elevated); box-shadow: var(--shadow-4); overflow: hidden;
   animation: rise 200ms var(--ease-decelerate);
 }
 .pal__head { display: flex; align-items: center; gap: 10px; padding: 0 16px; height: 52px; border-bottom: 1px solid var(--border-subtle); }
-.pal__input { flex: 1 1 auto; height: 32px; border: 0; background: transparent; color: var(--text-primary); font-size: 14px; outline: none; }
+.pal__input { flex: 1 1 auto; min-width: 0; height: 32px; border: 0; background: transparent; color: var(--text-primary); font-size: 14px; outline: none; }
 .pal__kbd { font-size: 11px; color: var(--text-tertiary); padding: 1px 5px; border: 1px solid var(--border-default); border-radius: var(--radius-sm); }
+.pal__close {
+  display: none; width: 32px; height: 32px; flex: 0 0 auto; align-items: center; justify-content: center;
+  border: 0; border-radius: var(--radius-md); background: transparent; color: var(--text-secondary);
+  font-size: 14px; cursor: pointer;
+}
 .pal__body { max-height: 52vh; overflow-y: auto; padding: 8px; }
 .pal__group { margin: 8px 10px 4px; font-size: 11px; color: var(--text-tertiary); font-weight: 500; }
 .pal__row {
-  display: flex; align-items: center; gap: 12px; width: 100%; height: 40px; padding: 0 10px;
-  border: 0; border-radius: var(--radius-sm); background: transparent; color: var(--text-primary); cursor: pointer;
+  display: flex; align-items: center; gap: 12px; width: 100%; min-height: 40px; padding: 6px 10px;
+  border: 0; border-radius: var(--radius-sm); background: transparent; color: var(--text-primary); cursor: pointer; text-align: left;
 }
 .pal__row:hover { background: var(--bg-hover); }
 .pal__bar { width: 3px; height: 22px; border-radius: var(--radius-full); flex: 0 0 auto; }
-.pal__title { font-size: 13px; }
-.pal__sub { font-size: 11px; color: var(--text-tertiary); flex: 1 1 auto; text-align: left; }
-.pal__code { font-size: 11px; font-weight: 600; }
+.pal__title { font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pal__sub { font-size: 11px; color: var(--text-tertiary); flex: 1 1 auto; min-width: 0; text-align: left; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pal__code { font-size: 11px; font-weight: 600; flex: 0 0 auto; }
 .pal__empty { padding: 24px 10px; text-align: center; font-size: 12px; color: var(--text-tertiary); }
+
+@media (max-width: 767px) {
+  .scrim { padding: 16px 12px; }
+  .pal { border-radius: var(--radius-lg); }
+  .pal__head { padding: 0 10px 0 14px; }
+  .pal__input { font-size: 16px; }
+  .pal__kbd { display: none; }
+  .pal__close { display: inline-flex; }
+  .pal__body { max-height: 68dvh; }
+  .pal__row { min-height: 44px; gap: 10px; }
+}
 </style>

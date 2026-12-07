@@ -28,7 +28,19 @@ const emit = defineEmits<{ close: [] }>()
 .dh__code { font-size: 11px; font-weight: 600; padding: 2px 7px; border-radius: var(--radius-full); background: var(--bg-inset); }
 .dh__title { margin: 0; font-size: 20px; line-height: 28px; font-weight: 600; flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .dh__close { border: 0; background: none; color: var(--text-secondary); cursor: pointer; font-size: 14px; }
-.dh__sub { margin: 6px 0 0; font-size: 11px; color: var(--text-tertiary); }
+.dh__sub { margin: 6px 0 0; font-size: 11px; color: var(--text-tertiary); word-break: break-all; }
 .dh__actions { margin-top: 14px; display: flex; gap: 8px; flex-wrap: wrap; }
 .dh__actions:empty { display: none; }
+
+@media (max-width: 767px) {
+  .dh__body { padding: 14px 14px 14px 16px; }
+  .dh__title { font-size: 17px; line-height: 24px; }
+  .dh__close {
+    width: 34px; height: 34px; flex: 0 0 auto;
+    display: inline-flex; align-items: center; justify-content: center;
+    border-radius: var(--radius-md); font-size: 15px;
+  }
+  .dh__close:hover { background: var(--bg-hover); }
+  .dh__actions { margin-top: 10px; }
+}
 </style>

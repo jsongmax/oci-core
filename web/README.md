@@ -5,7 +5,7 @@
 ## 运行
 
 ```bash
-cd vue
+cd web
 npm install
 npm run dev        # http://localhost:5173
 npm run build      # 输出到 ../internal/web/dist
@@ -25,12 +25,12 @@ src/
   lib/lifecycle.ts       §6.2 六态元数据（色、实心/空心、是否过渡态）
   lib/format.ts          配额语义色、count-up、复制、身份色取值
   data/                  演示数据（8 账号 / 30 实例 / 6 区域）—— 换成 API 调用即可
-  store/index.ts         reactive 全局状态 + 动作（含 §6.3 过渡态时序）
-  router/index.ts        路由（含 /m/* 移动端）
+  lib/columns.ts         表格列显隐/调序/调宽 + 全局单例 viewportWidth / isMobile
+  store/index.ts         reactive 全局状态 + 动作（含 §6.3 过渡态时序与 mobileNavOpen）
+  router/index.ts        hash 路由（单套路由覆盖桌面与移动端）
   components/            通用与业务组件
   views/                 页面
-  views/drawers/         四个抽屉
-  views/mobile/          移动端两屏
+  views/drawers/         四个抽屉（≤767px 自动全屏）
 ```
 
 ## 规格书条目对照
@@ -51,7 +51,7 @@ src/
 | §7 Tier 2 | 玻璃拟态、登录/总览光晕、侧栏磁吸指示器、抽屉滑入、图表渐变、分组折叠 |
 | §7 Tier 3 | `instance-ready`：扫光 + 徽章回弹 + IP 浮现 + toast 带 SSH 复制，≤1.2s |
 | §7 性能红线 | 只动画 transform/opacity；`MAX_CONCURRENT_PULSES = 12`；reduced-motion 与「减弱动效」全量降级 |
-| §9 响应式 | 各视图内的媒体查询（1599 / 1279 / 1023 / 767 断点）+ `/m/*` 移动端 |
+| §9 响应式 | 各视图与组件的媒体查询（1599 / 1279 / 1023 / 767 断点）+ `lib/columns.ts` 的 `isMobile` 移动端卡片视图与侧滑导航抽屉 |
 | §10 四态 | `SkeletonRows` / `EmptyState` / 错误保留原始错误码 / 权限自检列出缺失权限 |
 | §12 不在本期 | 未预留抢机相关视觉元素与入口 |
 

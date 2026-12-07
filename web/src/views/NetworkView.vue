@@ -22,6 +22,7 @@ import LoadingBar from '@/components/LoadingBar.vue'
 import SelectMenu, { type SelectGroup } from '@/components/SelectMenu.vue'
 import AccountGroupRow from '@/components/AccountGroupRow.vue'
 import { groupByAccount } from '@/lib/grouping'
+import { isMobile } from '@/lib/columns'
 
 const { state, accountById, ask, toast, toastError, visibleInstances, trackJob, refreshInstances } = useStore()
 const TABS = ['vcn', 'subnet', 'rules', 'publicIp', 'reservedIp', 'ipv6']
@@ -1521,6 +1522,7 @@ watch(active, tab => {
       <EmptyState v-else-if="vcns.length === 0" :title="t.networkPage.noVcns"
                   :body="t.networkPage.noVcnsBody" />
       <template v-else>
+        <div class="table-scroll"><div class="table-scroll__inner" style="min-width: 760px">
         <div class="head cols-vcn">
           <span>{{ t.networkPage.colName }}</span><span>{{ t.networkPage.colAccount }}</span><span>{{ t.networkPage.colRegion }}</span><span>CIDR</span><span>{{ t.networkPage.colSubnets }}</span><span>{{ t.networkPage.colInstances }}</span>
         </div>
@@ -1536,6 +1538,7 @@ watch(active, tab => {
           <span class="mono t-xs dim">{{ t.networkPage.countInstances(instancesIn(v.accountId, v.region)) }}</span>
         </div>
         </template>
+        </div></div>
       </template>
     </SectionCard>
 
@@ -1543,6 +1546,7 @@ watch(active, tab => {
       <SkeletonRows v-if="loading && !hasNet" :rows="3" />
       <EmptyState v-else-if="subnets.length === 0" :title="t.networkPage.noSubnets" />
       <template v-else>
+        <div class="table-scroll"><div class="table-scroll__inner" style="min-width: 790px">
         <div class="head cols-subnet">
           <span>{{ t.networkPage.colName }}</span><span>{{ t.networkPage.colAccount }}</span><span>{{ t.networkPage.colRegion }}</span><span>CIDR</span><span>{{ t.networkPage.colType }}</span><span>IPv6</span>
         </div>
@@ -1560,6 +1564,7 @@ watch(active, tab => {
           <span class="mono t-xs dim">{{ s.item.ipv6CidrBlock || '—' }}</span>
         </div>
         </template>
+        </div></div>
       </template>
     </SectionCard>
 
@@ -1579,6 +1584,7 @@ watch(active, tab => {
       </div>
 
       <SectionCard :title="t.networkPage.templatesTitle" :note="templateTargetNote">
+        <div class="table-scroll"><div class="table-scroll__inner" style="min-width: 680px">
         <div v-for="tpl in templates" :key="tpl.key" class="row cols-tpl">
           <span class="acct-bar" :style="{ background: tpl.dangerous ? 'var(--danger)' : 'var(--success)' }" />
           <span class="t-xs" :style="{ color: tpl.dangerous ? 'var(--danger)' : 'var(--success)', fontWeight: 600 }">
@@ -1592,6 +1598,7 @@ watch(active, tab => {
           <button class="btn btn--sm" :class="tpl.dangerous ? 'btn--danger' : ''"
                   :disabled="savingRules || !selectedList" @click="addTemplate(tpl)">{{ t.networkPage.add }}</button>
         </div>
+        </div></div>
       </SectionCard>
 
       <SectionCard :title="t.networkPage.customTitle" class="mt" :note="templateTargetNote">
@@ -1649,6 +1656,7 @@ watch(active, tab => {
         <SkeletonRows v-if="loading && !hasNet" :rows="4" />
         <EmptyState v-else-if="!selectedList" :title="t.networkPage.noLists" />
         <template v-else>
+          <div class="table-scroll"><div class="table-scroll__inner" style="min-width: 690px">
           <div class="head cols-rule">
             <span>{{ t.networkPage.colDir }}</span><span>{{ t.networkPage.colProto }}</span><span>{{ t.networkPage.colCidr }}</span><span>{{ t.networkPage.colPorts }}</span><span>{{ t.networkPage.colDesc }}</span><span />
           </div>
@@ -1663,6 +1671,7 @@ watch(active, tab => {
             </span>
             <button class="btn btn--sm btn--danger" :disabled="savingRules" @click="removeRule(r)">{{ t.common.delete }}</button>
           </div>
+          </div></div>
         </template>
       </SectionCard>
     </template>
@@ -1719,7 +1728,7 @@ watch(active, tab => {
 
       <SkeletonRows v-if="publicIpsLoading && !publicIpLoaded" :rows="2" />
       <EmptyState v-else-if="publicIps.length === 0" :title="t.networkPage.noIps" />
-      <template v-else>
+      <template v-else-if="!isMobile">
         <div class="head" :class="ipBatchMode ? 'cols-ip cols-ip--batch' : 'cols-ip'">
           <label v-if="ipBatchMode" class="ip-check">
             <input type="checkbox" :checked="allPublicIpsSelected" :indeterminate="somePublicIpsSelected"
@@ -1771,6 +1780,52 @@ watch(active, tab => {
             </button>
           </span>
         </div>
+        </template>
+      </template>
+      <template v-else>
+        <template v-for="g in ipGroups" :key="g.key">
+          <AccountGroupRow v-if="g.account" :account="g.account" :count="g.rows.length" unit="publicIp" />
+          <div v-for="r in g.rows" :key="r.key" class="m-ip"
+               :class="{ 'is-selected': ipBatchMode && selectedIpKeys.has(r.key) }">
+            <span class="acct-bar" :style="{ background: acctColor(accountById(r.accountId).colorIndex) }" />
+            <span v-if="ipBatchMode && selectedIpKeys.has(r.key)" class="sel-bar" />
+            <div class="m-ip__top">
+              <label v-if="ipBatchMode" class="ip-check m-ip__check">
+                <input type="checkbox" :checked="selectedIpKeys.has(r.key)"
+                       :aria-label="t.networkPage.selectIp(shownIp(r.ipAddress))"
+                       @change="toggleSelectIpRow(r.key)" />
+              </label>
+              <span class="mono t-sm m-ip__addr"><MaskedText :value="r.ipAddress" kind="ip" copyable /></span>
+              <span class="ip-tag t-2xs" :class="`ip-tag--${ipTagInfo(r).tone}`">{{ ipTagInfo(r).label }}</span>
+            </div>
+            <div class="m-ip__meta">
+              <AccountChip :account="accountById(r.accountId)" />
+              <span class="mono t-2xs dim">{{ r.region }}</span>
+              <span class="t-2xs m-ip__state" :style="{ color: r.instanceState === 'STOPPED' ? 'var(--warning)' : 'var(--text-secondary)' }">
+                {{ r.instanceState === 'STOPPED' ? t.networkPage.instanceStopped : t.networkPage.bound }}
+              </span>
+            </div>
+            <div class="m-ip__target t-xs">
+              <span>{{ r.instanceName }}</span>
+              <span v-if="!r.isPrimaryPrivateIp && r.privateIp" class="mono dim"> · <MaskedText :value="r.privateIp" kind="ip" /></span>
+            </div>
+            <div class="m-ip__acts">
+              <button v-if="r.lifetime !== 'RESERVED'" class="btn btn--sm" :disabled="rowIpBusy(r)" @click="openSwitchReserved(r)">
+                {{ t.networkPage.switchReserved }}
+              </button>
+              <button v-if="r.lifetime === 'RESERVED' && r.isPrimaryPrivateIp" class="btn btn--sm"
+                      :disabled="rowIpBusy(r)" @click="switchToEphemeral(r)">
+                {{ t.networkPage.switchEphemeral }}
+              </button>
+              <button class="btn btn--sm btn--warning" :disabled="rowIpBusy(r)" @click="changeIp(r)">
+                {{ t.networkPage.change }}
+              </button>
+              <button class="btn btn--sm" :class="{ 'btn--warning': r.lifetime !== 'RESERVED' }"
+                      :disabled="rowIpBusy(r)" @click="unassignPublicIp(r)">
+                {{ r.lifetime === 'RESERVED' ? t.networkPage.unbindIp : t.networkPage.releaseIp }}
+              </button>
+            </div>
+          </div>
         </template>
       </template>
     </SectionCard>
@@ -1825,7 +1880,7 @@ watch(active, tab => {
       <SkeletonRows v-if="(loading && !hasNet) || (reservedIpsLoading && !reservedIpLoaded)" :rows="2" />
       <EmptyState v-else-if="reservedIps.length === 0" :title="t.networkPage.noReservedIps"
                   :body="t.networkPage.noReservedIpsBody" />
-      <template v-else>
+      <template v-else-if="!isMobile">
         <div class="head cols-reserved">
           <span>IP</span><span>{{ t.networkPage.colName }}</span><span>{{ t.networkPage.colAccount }}</span><span>{{ t.networkPage.colRegion }}</span><span>{{ t.networkPage.colBindTarget }}</span><span>{{ t.networkPage.colState }}</span><span />
         </div>
@@ -1865,6 +1920,49 @@ watch(active, tab => {
         </div>
         </template>
       </template>
+      <template v-else>
+        <template v-for="g in reservedGroups" :key="g.key">
+          <AccountGroupRow v-if="g.account" :account="g.account" :count="g.rows.length" unit="publicIp" />
+          <div v-for="r in g.rows" :key="r.accountId + r.id" class="m-ip">
+            <span class="acct-bar" :style="{ background: acctColor(accountById(r.accountId).colorIndex) }" />
+            <div class="m-ip__top">
+              <span class="mono t-sm m-ip__addr"><MaskedText :value="r.ipAddress" kind="ip" copyable /></span>
+              <span class="t-2xs m-ip__state" :style="{ color: r.assigned ? 'var(--text-secondary)' : (!r.lifecycleState || r.lifecycleState === 'AVAILABLE') ? 'var(--success)' : 'var(--warning)' }">
+                {{ r.assigned ? t.networkPage.bound : (!r.lifecycleState || r.lifecycleState === 'AVAILABLE') ? t.networkPage.reservedAvailable : t.networkPage.reservedTransitioning }}
+              </span>
+            </div>
+            <div class="m-ip__meta">
+              <AccountChip :account="accountById(r.accountId)" />
+              <span class="mono t-2xs dim">{{ r.region }}</span>
+              <span v-if="r.displayName" class="t-2xs dim">{{ r.displayName }}</span>
+            </div>
+            <div class="m-ip__target t-xs">
+              <template v-if="r.instanceId">
+                <span>{{ r.instanceName }}</span>
+                <span class="ip-tag t-2xs" :class="!r.isPrimaryPrivateIp ? 'ip-tag--sec-reserved' : 'ip-tag--reserved'">
+                  {{ !r.isPrimaryPrivateIp ? t.networkPage.reservedTagSecondary : !r.isPrimaryVnic ? t.networkPage.reservedTagSecondaryVnic : t.networkPage.reservedTagPrimary }}
+                </span>
+                <span v-if="r.privateIp" class="mono dim"><MaskedText :value="r.privateIp" kind="ip" /></span>
+              </template>
+              <span v-else-if="r.assigned" class="dim">{{ t.networkPage.reservedBoundOther }}</span>
+              <span v-else class="dim">{{ t.networkPage.reservedUnbound }}</span>
+            </div>
+            <div class="m-ip__acts">
+              <button v-if="r.assigned" class="btn btn--sm btn--warning" :disabled="reservedBusyId === r.id" @click="unbindReserved(r)">
+                {{ t.networkPage.unbind }}
+              </button>
+              <template v-else>
+                <button class="btn btn--sm" :disabled="reservedBusyId === r.id || (!!r.lifecycleState && r.lifecycleState !== 'AVAILABLE')" @click="openBindPanel(r)">
+                  {{ t.networkPage.bind }}
+                </button>
+                <button class="btn btn--sm btn--warning" :disabled="reservedBusyId === r.id || (!!r.lifecycleState && r.lifecycleState !== 'AVAILABLE')" @click="releaseReserved(r)">
+                  {{ t.networkPage.release }}
+                </button>
+              </template>
+            </div>
+          </div>
+        </template>
+      </template>
     </SectionCard>
 
     <SectionCard v-else :title="t.networkPage.v6Title" :note="t.networkPage.v6Note">
@@ -1872,6 +1970,7 @@ watch(active, tab => {
       <EmptyState v-else-if="ipv6Prefixes.length === 0" :title="t.networkPage.noV6"
                   :body="t.networkPage.noV6Body" />
       <template v-else>
+        <div class="table-scroll"><div class="table-scroll__inner" style="min-width: 720px">
         <div class="head cols-ipv6"><span>{{ t.networkPage.colPrefix }}</span><span>{{ t.networkPage.colAccount }}</span><span>{{ t.networkPage.colRegion }}</span><span>VCN</span><span>{{ t.networkPage.colAssigned }}</span></div>
         <template v-for="g in ipv6Groups" :key="g.key">
         <AccountGroupRow v-if="g.account" :account="g.account" :count="g.rows.length" unit="prefix" />
@@ -1884,6 +1983,7 @@ watch(active, tab => {
           <span class="t-xs dim">{{ t.networkPage.countPrefix(p.assigned) }}</span>
         </div>
         </template>
+        </div></div>
       </template>
     </SectionCard>
     </div>
@@ -1993,4 +2093,33 @@ watch(active, tab => {
 .res-target { display: inline-flex !important; align-items: center; gap: 6px; overflow: hidden; }
 .res-target__name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .res-acts { display: flex; align-items: center; justify-content: flex-end; gap: 6px; overflow: visible !important; }
+
+/* ---- 移动端公网 IP / 预留 IP 卡片 ---- */
+.m-ip {
+  position: relative; padding: 12px 14px 12px 17px;
+  border-bottom: 1px solid var(--border-subtle);
+  display: flex; flex-direction: column; gap: 8px;
+}
+.m-ip:last-child { border-bottom: 0; }
+.m-ip.is-selected { background: color-mix(in srgb, var(--accent) 6%, transparent); }
+.m-ip__top { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.m-ip__check input { width: 17px; height: 17px; }
+.m-ip__addr { font-weight: 600; }
+.m-ip__meta { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.m-ip__state { margin-left: auto; }
+.m-ip__target { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; color: var(--text-primary); }
+.m-ip__acts { display: flex; flex-wrap: wrap; gap: 6px; padding-top: 2px; }
+
+@media (max-width: 767px) {
+  .net-actions { flex-wrap: wrap; justify-content: flex-end; }
+  .picker { flex-direction: column; align-items: stretch; padding: 12px 14px; }
+  .picker :deep(.sm__trigger) { width: 100%; }
+  .warn-bar { flex-direction: column; align-items: stretch; gap: 10px; }
+  .manual { padding: 14px; grid-template-columns: 1fr; }
+  .manual-foot { flex-direction: column; align-items: stretch; padding: 0 14px 14px; }
+  .inline-form,
+  .inline-form--bind,
+  .inline-form--switch { grid-template-columns: 1fr; padding: 12px 14px; }
+  .inline-form__actions { justify-self: stretch; justify-content: flex-end; }
+}
 </style>

@@ -56,10 +56,12 @@ function submit() {
 <style scoped>
 .scrim {
   position: fixed; inset: 0; z-index: 60; display: flex; align-items: center; justify-content: center;
+  padding: 16px;
   background: var(--scrim); backdrop-filter: blur(3px);
 }
 .dlg {
-  width: 400px; max-width: calc(100vw - 32px); padding: 24px; border-radius: var(--radius-xl);
+  width: 400px; max-width: 100%; max-height: 90dvh; overflow-y: auto;
+  padding: 24px; border-radius: var(--radius-xl);
   border: 1px solid var(--border-default); background: var(--bg-elevated);
   box-shadow: var(--shadow-4); animation: pop var(--dur-normal) var(--ease-spring);
 }
@@ -68,4 +70,10 @@ function submit() {
 .dlg__label { display: block; margin-top: 14px; font-size: 12px; color: var(--text-secondary); }
 .dlg__input { width: 100%; margin-top: 6px; height: 38px; letter-spacing: 0.2em; }
 .dlg__foot { margin-top: 20px; display: flex; justify-content: flex-end; gap: 10px; }
+
+@media (max-width: 480px) {
+  .dlg { padding: 20px 18px; border-radius: var(--radius-lg); }
+  .dlg__foot { flex-direction: column-reverse; }
+  .dlg__foot .btn { width: 100%; }
+}
 </style>

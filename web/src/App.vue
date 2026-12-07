@@ -19,10 +19,10 @@ const bare = computed(() => route.meta.bare === true)
 </script>
 
 <template>
-  <template v-if="bare">
+  <div v-if="bare" class="bare-shell">
     <component :is="DemoBanner" v-if="DemoBanner" />
     <RouterView />
-  </template>
+  </div>
 
   <div v-else class="shell">
     <AppSidebar />
@@ -46,7 +46,8 @@ const bare = computed(() => route.meta.bare === true)
 </template>
 
 <style scoped>
+.bare-shell { display: flex; flex-direction: column; min-height: 100%; height: 100%; overflow: hidden; }
 .shell { display: flex; height: 100%; overflow: hidden; }
 .shell__main { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; }
-.shell__content { flex: 1 1 auto; overflow-y: auto; overflow-x: hidden; }
+.shell__content { flex: 1 1 auto; overflow-y: auto; overflow-x: hidden; -webkit-overflow-scrolling: touch; }
 </style>

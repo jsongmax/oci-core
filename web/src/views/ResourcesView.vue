@@ -448,7 +448,7 @@ const stateText = (s: string) => (t.enums.lifecycle as Record<string, string>)[s
             <div :key="active">
               <template v-if="active === 'compute'">
                 <EmptyState v-if="data.instances.length === 0" :title="t.resources.noInstances" />
-                <template v-else>
+                <div v-else class="table-scroll"><div class="table-scroll__inner" style="min-width: 820px">
                   <div class="head cols-inst"><span>{{ t.resources.colName }}</span><span>{{ t.resources.colRegion }}</span><span>{{ t.resources.colShape }}</span><span>{{ t.resources.colConfig }}</span><span>{{ t.resources.colBoot }}</span><span>{{ t.resources.colState }}</span></div>
                   <div v-for="i in data.instances" :key="i.id" class="row cols-inst">
                     <button class="link t-xs" @click="openDrawer({ kind: 'instance', id: i.id, tab: 'overview' })">{{ i.name }}</button>
@@ -458,12 +458,12 @@ const stateText = (s: string) => (t.enums.lifecycle as Record<string, string>)[s
                     <span class="mono t-xs dim">{{ i.bootVolumeGb }} GB</span>
                     <span class="t-xs">{{ stateText(i.lifecycleState) }}</span>
                   </div>
-                </template>
+                </div></div>
               </template>
 
               <template v-else-if="active === 'storage'">
                 <EmptyState v-if="data.volumes.length === 0" :title="t.resources.noVolumes" />
-                <template v-else>
+                <div v-else class="table-scroll"><div class="table-scroll__inner" style="min-width: 860px">
                   <div class="head cols-vol"><span>{{ t.resources.colName }}</span><span>{{ t.resources.colType }}</span><span>{{ t.resources.colRegionAd }}</span><span>{{ t.resources.colSize }}</span><span>VPU</span><span>{{ t.resources.colAttached }}</span><span>{{ t.resources.colCreated }}</span><span /></div>
                   <div v-for="v in data.volumes" :key="v.id" class="row cols-vol">
                     <span class="mono t-xs">{{ v.displayName || t.common.unnamed }}</span>
@@ -481,12 +481,12 @@ const stateText = (s: string) => (t.enums.lifecycle as Record<string, string>)[s
                       </button>
                     </span>
                   </div>
-                </template>
+                </div></div>
               </template>
 
               <template v-else-if="active === 'publicIp'">
                 <EmptyState v-if="data.publicIps.length === 0" :title="t.resources.noIps" />
-                <template v-else>
+                <div v-else class="table-scroll"><div class="table-scroll__inner" style="min-width: 720px">
                   <div class="head cols-ip"><span>{{ t.resources.colAddress }}</span><span>{{ t.resources.colType }}</span><span>{{ t.resources.colRegion }}</span><span>{{ t.resources.colBoundTo }}</span><span>{{ t.resources.colState }}</span><span /></div>
                   <div v-for="ip in data.publicIps" :key="ip.id" class="row cols-ip">
                     <span class="mono t-xs"><MaskedText :value="ip.ipAddress" kind="ip" copyable /></span>
@@ -503,12 +503,12 @@ const stateText = (s: string) => (t.enums.lifecycle as Record<string, string>)[s
                       </button>
                     </span>
                   </div>
-                </template>
+                </div></div>
               </template>
 
               <template v-else-if="active === 'network'">
                 <EmptyState v-if="data.vcns.length === 0" :title="t.resources.noVcns" :body="t.resources.noVcnsBody" />
-                <template v-else>
+                <div v-else class="table-scroll"><div class="table-scroll__inner" style="min-width: 740px">
                   <div class="head cols-vcn"><span>VCN</span><span>{{ t.resources.colRegion }}</span><span>IPv4</span><span>IPv6</span><span>{{ t.resources.colSubnets }}</span><span>{{ t.resources.colIgw }}</span></div>
                   <div v-for="v in data.vcns" :key="v.id" class="row cols-vcn">
                     <span class="mono t-xs">{{ v.displayName }}</span>
@@ -519,12 +519,12 @@ const stateText = (s: string) => (t.enums.lifecycle as Record<string, string>)[s
                     <span v-if="v.internetGateway?.isEnabled" class="t-xs">{{ t.resources.enabled }}</span>
                     <span v-else class="t-xs tone-warn">{{ v.internetGateway ? t.resources.gwDisabled : t.resources.gwNone }}</span>
                   </div>
-                </template>
+                </div></div>
               </template>
 
               <template v-else>
                 <EmptyState v-if="data.consoleConnections.length === 0" :title="t.resources.noConsoles" />
-                <template v-else>
+                <div v-else class="table-scroll"><div class="table-scroll__inner" style="min-width: 680px">
                   <div class="head cols-cc"><span>{{ t.resources.colInstance }}</span><span>{{ t.resources.colRegion }}</span><span>{{ t.resources.colState }}</span><span>{{ t.resources.colFingerprint }}</span><span /></div>
                   <div v-for="c in data.consoleConnections" :key="c.id" class="row cols-cc">
                     <button class="link t-xs" @click="openDrawer({ kind: 'instance', id: c.instance.instanceId, tab: 'console' })">
@@ -539,7 +539,7 @@ const stateText = (s: string) => (t.enums.lifecycle as Record<string, string>)[s
                       </button>
                     </span>
                   </div>
-                </template>
+                </div></div>
               </template>
             </div>
           </Transition>
@@ -607,4 +607,13 @@ const stateText = (s: string) => (t.enums.lifecycle as Record<string, string>)[s
 .cols-ip { grid-template-columns: 170px 56px 130px minmax(140px, 1fr) 96px 64px; }
 .cols-vcn { grid-template-columns: minmax(140px, 1fr) 130px 150px minmax(120px, 1fr) 48px 90px; }
 .cols-cc { grid-template-columns: minmax(150px, 1fr) 130px 90px minmax(160px, 1.4fr) 64px; }
+
+@media (max-width: 767px) {
+  .head-actions :deep(.sm__trigger) { flex: 1 1 180px; }
+  .pend { flex-wrap: wrap; padding: 12px 14px; }
+  .pend__acts { width: 100%; justify-content: flex-end; }
+  .meters { padding: 12px 14px; }
+  .meters :deep(.meter) { grid-template-columns: minmax(76px, 118px) minmax(44px, 1fr) max-content; }
+  .meter-unknown { grid-template-columns: minmax(76px, 118px) 1fr; }
+}
 </style>

@@ -1059,7 +1059,7 @@ onMounted(() => {
 }
 .ca-search {
   flex: 1 1 240px;
-  min-width: 200px;
+  min-width: min(200px, 100%);
   max-width: 380px;
   height: 30px;
   font-size: 12px;
@@ -1280,5 +1280,25 @@ onMounted(() => {
     display: none;
   }
   .ca-detail__grid { grid-template-columns: 1fr; }
+}
+
+@media (max-width: 767px) {
+  .ca-head { display: none; }
+  .ca-search { max-width: none; height: 36px; font-size: 14px; }
+  .ca-count { margin-left: 0; }
+  .ca-row.ca-cols {
+    display: grid;
+    grid-template-columns: 14px 1fr auto;
+    gap: 4px 10px;
+    padding: 10px 12px 10px 14px;
+    align-items: start;
+  }
+  .ca-row > .ca-chev { grid-row: 1 / span 2; align-self: center; }
+  /* 时间挪到第二行左侧，事件名占第一行主位，动作/状态占第一行右侧 */
+  .ca-row > span:nth-child(3) { grid-column: 2 / -1; grid-row: 2; font-size: 11px; }
+  .ca-row > .ca-event { grid-column: 2; grid-row: 1; }
+  .ca-row > .ca-act { grid-column: 3; grid-row: 1; justify-content: flex-end; }
+  .ca-row > .ca-cell { display: none; }
+  .ca-detail { padding: 12px 14px; }
 }
 </style>

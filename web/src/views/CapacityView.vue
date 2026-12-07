@@ -390,4 +390,20 @@ const availableCount = computed(() =>
   color: var(--danger); max-width: 260px;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
+
+@media (max-width: 767px) {
+  .pad { padding: 14px; }
+  .probe { flex-direction: column; align-items: stretch; }
+  .probe :deep(.sm__trigger) { width: 100%; }
+  .probe__num .input { width: 100%; }
+  .result { height: auto; min-height: 44px; padding: 10px 0; flex-wrap: wrap; gap: 6px 10px; }
+  .result__err { flex-basis: 100%; white-space: normal; word-break: break-word; }
+  .watch {
+    height: auto; padding: 12px 14px 12px 17px;
+    flex-wrap: wrap; gap: 8px 10px; align-items: center;
+  }
+  .watch__status { width: auto; }
+  .watch__spacer { display: none; }
+  .watch__err { flex-basis: 100%; max-width: none; white-space: normal; word-break: break-word; }
+}
 </style>

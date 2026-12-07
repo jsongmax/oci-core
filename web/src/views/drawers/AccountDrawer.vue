@@ -648,4 +648,10 @@ Allow group 'OCI Core' to read all-resources in tenancy`" />
 .rule__bar { width: 3px; height: 22px; flex: 0 0 auto; border-radius: var(--radius-full); }
 .rule__desc { margin-left: auto; }
 .pad { padding: 14px 16px; display: flex; flex-direction: column; gap: 8px; }
+
+@media (max-width: 767px) {
+  .rule { flex-wrap: wrap; padding: 10px 14px; gap: 8px 10px; }
+  .pad { padding: 12px 14px; }
+  .sk-quota__row { grid-template-columns: 68px 1fr 84px; }
+}
 </style>

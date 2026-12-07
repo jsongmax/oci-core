@@ -65,4 +65,10 @@ dd.has-action { display: flex; align-items: center; justify-content: space-betwe
 .kv__act:hover:not(:disabled) { color: var(--text-primary); background: var(--bg-hover); }
 .kv__act.is-warning { border-color: var(--warning); color: var(--warning); }
 .kv__act:disabled { opacity: 0.45; cursor: not-allowed; }
+
+@media (max-width: 480px) {
+  .kv { padding: 6px 14px 10px; grid-template-columns: 94px 1fr; column-gap: 8px; }
+  dd.has-action { flex-wrap: wrap; }
+  .kv__act { height: 28px; padding: 0 10px; }
+}
 </style>

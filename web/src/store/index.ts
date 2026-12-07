@@ -52,6 +52,8 @@ const state = reactive({
   theme: (localStorage.getItem('oci.theme') as 'dark' | 'light') ?? 'dark',
   accentName: localStorage.getItem('oci.accent') ?? 'cyan',
   sidebarCollapsed: false,
+  /** 移动端/窄屏导航抽屉开关，与桌面端 sidebarCollapsed 独立，避免缩放污染桌面偏好 */
+  mobileNavOpen: false,
   density: (localStorage.getItem('oci.density') as Density) ?? 'comfy',
   /**
    * 隐私模式：邮箱、IP、OCID、指纹默认打码，点眼睛按钮单独展开。

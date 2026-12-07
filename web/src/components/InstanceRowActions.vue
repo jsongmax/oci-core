@@ -220,7 +220,7 @@ function askTerminate() {
 .acts__scrim { position: fixed; inset: 0; z-index: 44; }
 .acts__menu {
   /* fixed + teleport：绝对定位会被表格卡片的 overflow: hidden 裁掉。 */
-  position: fixed; z-index: 45; width: 228px; padding: 6px;
+  position: fixed; z-index: 45; width: 228px; max-width: calc(100vw - 16px); padding: 6px;
   border-radius: var(--radius-md); border: 1px solid var(--border-default);
   background: var(--bg-elevated); box-shadow: var(--shadow-3);
   animation: rise var(--dur-fast) var(--ease-decelerate);
@@ -236,4 +236,10 @@ function askTerminate() {
 .acts__menu .is-warning { color: var(--warning); }
 .acts__menu .is-danger { color: var(--danger); }
 .acts__hint { font-size: 11px; color: var(--text-tertiary); }
+
+@media (max-width: 767px) {
+  .acts { gap: 6px; }
+  .acts__menu { width: 248px; }
+  .acts__menu button { height: 40px; font-size: 14px; }
+}
 </style>

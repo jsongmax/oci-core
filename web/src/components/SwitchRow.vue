@@ -44,4 +44,8 @@ const emit = defineEmits<{ 'update:modelValue': [boolean] }>()
   transition: transform var(--dur-fast) var(--ease-standard);
 }
 .track.is-on .knob { transform: translateX(16px); }
+
+@media (max-width: 767px) {
+  .swrow { padding: 14px; gap: 12px; }
+}
 </style>

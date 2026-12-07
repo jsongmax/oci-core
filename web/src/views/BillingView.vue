@@ -603,7 +603,7 @@ const currencyLabel = (c: string) => (c && c !== '—' ? ' · ' + c : '')
 /* ---- KPI ---- */
 .kpis { display: flex; gap: 12px; flex-wrap: wrap; margin-bottom: 16px; }
 .kpi {
-  flex: 1 1 200px; min-width: 200px; padding: 14px 16px;
+  flex: 1 1 200px; min-width: min(200px, 100%); padding: 14px 16px;
   display: flex; flex-direction: column; gap: 4px;
 }
 .kpi__v { font-size: 22px; font-weight: 600; line-height: 1.3; }
@@ -667,7 +667,7 @@ const currencyLabel = (c: string) => (c && c !== '—' ? ' · ' + c : '')
 }
 /* 260px 装不下「名字 + 条 + 数值」三段：名字一加宽，条就被挤成零宽。
    放到 300px，下面三段的宽度之和才留得出条的位置。 */
-.split { flex: 1 1 300px; min-width: 300px; }
+.split { flex: 1 1 300px; min-width: min(300px, 100%); }
 .split--wide { flex: 1 1 100%; }
 .egress {
   display: flex; align-items: baseline; flex-wrap: wrap; gap: 6px 14px;
@@ -717,5 +717,19 @@ const currencyLabel = (c: string) => (c && c !== '—' ? ' · ' + c : '')
 
 @media (max-width: 900px) {
   .acct__last, .acct__region { display: none; }
+}
+
+@media (max-width: 767px) {
+  .kpis { gap: 10px; }
+  .kpi { flex: 1 1 calc(50% - 6px); min-width: 140px; padding: 12px 14px; }
+  .kpi__v { font-size: 19px; }
+  .acct { height: auto; min-height: 50px; padding: 10px 14px 10px 17px; flex-wrap: wrap; gap: 6px 10px; }
+  .acct__err { flex-basis: 100%; max-width: none; white-space: normal; word-break: break-word; }
+  .range { flex-wrap: wrap; }
+  .chart { padding: 14px; }
+  .splits { padding: 14px; gap: 20px; }
+  .brow__k { width: 92px; }
+  .brow__v { width: auto; max-width: 112px; }
+  .egress-month { margin: 0 14px 12px; }
 }
 </style>

@@ -263,4 +263,14 @@ function openInstance(id: string) {
   flex-shrink: 0;
   padding-top: 2px;
 }
+
+@media (max-width: 767px) {
+  .task { flex-direction: column; align-items: stretch; gap: 10px; padding: 12px 14px 12px 17px; }
+  .task__errmsg { white-space: normal; word-break: break-word; }
+  .task__right {
+    justify-content: flex-end; flex-wrap: wrap;
+    padding-top: 8px; border-top: 1px solid var(--border-subtle);
+  }
+  .task__right > .mono { margin-right: auto; }
+}
 </style>

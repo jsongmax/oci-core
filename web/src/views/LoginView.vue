@@ -182,9 +182,11 @@ function onTotpPaste(e: ClipboardEvent) {
 
 <template>
   <div class="login">
-    <div class="login__grid" aria-hidden="true" />
-    <div class="login__glow login__glow--a" aria-hidden="true" />
-    <div class="login__glow login__glow--b" aria-hidden="true" />
+    <div class="login__bg" aria-hidden="true">
+      <div class="login__grid" />
+      <div class="login__glow login__glow--a" />
+      <div class="login__glow login__glow--b" />
+    </div>
 
     <div :key="shakeKey" class="login__card glass" :class="{ 'is-shaking': error }">
       <div class="login__brand"><span class="login__mark" /><span>OCI Core</span></div>
@@ -298,7 +300,13 @@ function onTotpPaste(e: ClipboardEvent) {
 <style scoped>
 .login__lang { margin-left: auto; border: 0; background: none; color: var(--text-tertiary); font-size: 11px; cursor: pointer; }
 .login__lang:hover { color: var(--text-primary); }
-.login { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; overflow: hidden; background: var(--bg-base); }
+.login {
+  position: relative; flex: 1 1 auto; min-height: 0;
+  display: flex; overflow-y: auto; overflow-x: hidden; -webkit-overflow-scrolling: touch;
+  padding: 20px 16px calc(20px + env(safe-area-inset-bottom, 0px));
+  background: var(--bg-base);
+}
+.login__bg { position: fixed; inset: 0; overflow: hidden; pointer-events: none; }
 .login__grid {
   position: absolute; inset: 0; opacity: 0.55;
   background-image:
@@ -318,7 +326,9 @@ function onTotpPaste(e: ClipboardEvent) {
   animation: drift 74s ease-in-out infinite reverse;
 }
 .login__card {
-  position: relative; width: 400px; padding: 32px; border-radius: var(--radius-xl); box-shadow: var(--shadow-4);
+  position: relative; z-index: 1; margin: auto;
+  width: 400px; max-width: 100%; padding: 32px;
+  border-radius: var(--radius-xl); box-shadow: var(--shadow-4);
 }
 .login__card.is-shaking { animation: shake var(--dur-slow) var(--ease-standard); }
 .login__brand { display: flex; align-items: center; gap: 9px; margin-bottom: 26px; font-size: 16px; font-weight: 600; }
@@ -335,7 +345,7 @@ function onTotpPaste(e: ClipboardEvent) {
 }
 .login__secret-value { flex: 1 1 auto; font-size: 13px; letter-spacing: 0.06em; word-break: break-all; }
 .login__copy { flex: none; height: 28px; font-size: 11px; }
-.login__qr { align-self: center; }
+.login__qr { align-self: center; max-width: 100%; }
 .login__uri { margin-top: -6px; font-size: 11px; color: var(--accent); }
 .sr-only {
   position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
@@ -365,7 +375,19 @@ function onTotpPaste(e: ClipboardEvent) {
 }
 .login__foot {
   margin-top: 24px; padding-top: 14px; border-top: 1px solid var(--border-subtle);
-  display: flex; justify-content: space-between; gap: 12px;
+  display: flex; justify-content: space-between; align-items: center; gap: 12px;
   font-size: 11px; line-height: 16px; color: var(--text-tertiary);
+}
+
+@media (max-width: 480px) {
+  .login { padding: 16px 12px calc(16px + env(safe-area-inset-bottom, 0px)); }
+  .login__card { padding: 24px 18px; border-radius: var(--radius-lg); }
+  .login__brand { margin-bottom: 20px; }
+  .login__submit { height: 42px; }
+  .login__skip { height: 38px; }
+  .login__boxes { gap: 6px; }
+  .login__box { height: 46px; font-size: 20px; }
+  .login__totp-input { font-size: 20px; }
+  .login__secret { flex-wrap: wrap; }
 }
 </style>

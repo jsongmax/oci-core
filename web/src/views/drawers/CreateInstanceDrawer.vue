@@ -1186,4 +1186,22 @@ input[type='range'] { width: 100%; accent-color: var(--accent); }
 
 .chips__custom { margin-top: 8px; }
 
+@media (max-width: 767px) {
+  .head { padding: 14px 14px 12px 16px; }
+  .head__title { font-size: 17px; line-height: 24px; }
+  .head__close {
+    width: 34px; height: 34px; display: inline-flex; align-items: center; justify-content: center;
+    border-radius: var(--radius-md); font-size: 15px;
+  }
+  .steps { overflow-x: auto; -webkit-overflow-scrolling: touch; scrollbar-width: none; padding-bottom: 2px; }
+  .steps::-webkit-scrollbar { display: none; }
+  .steps li { flex: 1 0 auto; min-width: 54px; }
+  .opt { padding: 12px 14px; }
+  .pad { padding: 14px; }
+  .foot {
+    padding: 12px 14px calc(12px + env(safe-area-inset-bottom, 0px));
+    flex-wrap: wrap; justify-content: flex-end;
+  }
+}
+
 </style>

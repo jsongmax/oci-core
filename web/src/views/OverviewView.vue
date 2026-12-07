@@ -450,4 +450,26 @@ const timeline = computed(() =>
   .kpis { grid-template-columns: repeat(2, 1fr); }
   .grid-6-4 { grid-template-columns: 1fr; }
 }
+
+@media (max-width: 767px) {
+  .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+  .kpi__value { font-size: 28px; line-height: 34px; }
+  .kpi__sub { font-size: 11px; }
+  .alerts { margin-top: 16px; }
+  .alerts__head { padding: 12px 14px; }
+  .alerts__row {
+    height: auto; min-height: 52px; padding: 10px 14px;
+    flex-wrap: wrap; gap: 6px 10px; align-items: center;
+  }
+  .alerts__text { flex-basis: 100%; white-space: normal; overflow: visible; text-overflow: clip; line-height: 18px; }
+  .alerts__detail { flex: 1 1 0; min-width: 0; margin-left: 0; white-space: normal; word-break: break-word; line-height: 16px; }
+  .grid-6-4 { margin-top: 16px; gap: 14px; }
+  .hunt { height: auto; min-height: 44px; padding: 10px 14px; flex-wrap: wrap; gap: 4px 10px; }
+  .hunt__name { flex-basis: calc(100% - 60px); }
+  .hunt__at { width: auto; margin-left: auto; }
+  .quotas { padding: 14px; }
+  .tl__row { height: auto; min-height: 44px; padding: 10px 14px; flex-wrap: wrap; gap: 4px 10px; }
+  .tl__text { flex-basis: 100%; white-space: normal; overflow: visible; text-overflow: clip; line-height: 18px; }
+  .tl__at { width: auto; margin-left: auto; }
+}
 </style>

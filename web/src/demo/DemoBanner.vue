@@ -25,8 +25,9 @@ const text = computed(() => locale.value === 'en'
 
 <style scoped>
 .demo-banner {
+  position: relative; z-index: 2;
   flex: 0 0 auto; display: flex; align-items: center; gap: 10px; min-height: 30px; padding: 4px 16px;
-  background: var(--accent-soft); border-bottom: 1px solid var(--accent); color: var(--text-primary); font-size: 12px;
+  background: color-mix(in srgb, var(--accent) 12%, var(--bg-base)); border-bottom: 1px solid var(--accent); color: var(--text-primary); font-size: 12px;
 }
 .demo-banner__tag {
   flex: 0 0 auto; padding: 1px 8px; border-radius: var(--radius-full);

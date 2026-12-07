@@ -1837,4 +1837,18 @@ watch(metricHours, () => void loadMetrics())
 .job-banner__text { flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .job-banner__pct { color: var(--text-secondary); }
 @keyframes job-spin { to { transform: rotate(360deg); } }
+
+@media (max-width: 767px) {
+  .ip-group { padding: 12px 14px; }
+  .ip-slot__main { flex: 1 1 100%; }
+  .ip-slot__acts { width: 100%; justify-content: flex-start; }
+  .bind-box__row :deep(.sm__trigger) { min-width: 0; width: 100%; }
+  .bind-box__acts { width: 100%; justify-content: flex-end; }
+  .priv-form { padding: 12px 14px; }
+  .pad { padding: 12px 14px; }
+  .pad--row { flex-wrap: wrap; gap: 10px; }
+  .range { flex-wrap: wrap; }
+  .rule { flex-wrap: wrap; padding: 10px 14px; gap: 8px 10px; }
+  .rule__desc { white-space: normal; text-align: left; }
+}
 </style>

@@ -16,7 +16,7 @@ import InstanceRowActions from '@/components/InstanceRowActions.vue'
 import SkeletonRows from '@/components/SkeletonRows.vue'
 import LoadingBar from '@/components/LoadingBar.vue'
 import ColumnPicker from '@/components/ColumnPicker.vue'
-import { useColumns, type ColumnDef } from '@/lib/columns'
+import { useColumns, isMobile, type ColumnDef } from '@/lib/columns'
 
 const store = useStore()
 const {
@@ -340,24 +340,28 @@ const bootTone = (i: Instance) =>
     <p v-if="state.loadError" class="load-err">{{ state.loadError }}</p>
 
     <div class="toolbar">
-      <button v-for="f in filters" :key="f" class="pill"
-              :class="{ 'is-active': state.stateFilter === f }" @click="state.stateFilter = f">
-        {{ t.instancesPage.filter[f] }}<span class="mono toolbar__count">{{ countByFilter(f) }}</span>
-      </button>
+      <div class="toolbar__filters">
+        <button v-for="f in filters" :key="f" class="pill"
+                :class="{ 'is-active': state.stateFilter === f }" @click="state.stateFilter = f">
+          {{ t.instancesPage.filter[f] }}<span class="mono toolbar__count">{{ countByFilter(f) }}</span>
+        </button>
+      </div>
       <span class="toolbar__spacer" />
-      <!-- 隐私模式关着时 IP 本来就是明文，按钮没有意义 -->
-      <button v-if="state.privacyMode" class="pill" :class="{ 'is-active': ipsRevealed }"
-              :title="ipsRevealed ? t.instancesPage.maskIps : t.instancesPage.revealIps"
-              @click="ipsRevealed = !ipsRevealed">{{ ipsRevealed ? t.instancesPage.hideIp : t.instancesPage.showIp }}</button>
-      <button class="pill" :class="{ 'is-active': state.groupByAccount }"
-              @click="state.groupByAccount = !state.groupByAccount">{{ t.instancesPage.groupByAccount }}</button>
-      <button class="pill" @click="state.density = state.density === 'comfy' ? 'compact' : 'comfy'">
-        {{ state.density === 'comfy' ? t.instancesPage.comfy : t.instancesPage.compact }}
-      </button>
-      <ColumnPicker :columns="cols" />
+      <div class="toolbar__tools">
+        <!-- 隐私模式关着时 IP 本来就是明文，按钮没有意义 -->
+        <button v-if="state.privacyMode" class="pill" :class="{ 'is-active': ipsRevealed }"
+                :title="ipsRevealed ? t.instancesPage.maskIps : t.instancesPage.revealIps"
+                @click="ipsRevealed = !ipsRevealed">{{ ipsRevealed ? t.instancesPage.hideIp : t.instancesPage.showIp }}</button>
+        <button class="pill" :class="{ 'is-active': state.groupByAccount }"
+                @click="state.groupByAccount = !state.groupByAccount">{{ t.instancesPage.groupByAccount }}</button>
+        <button v-if="!isMobile" class="pill" @click="state.density = state.density === 'comfy' ? 'compact' : 'comfy'">
+          {{ state.density === 'comfy' ? t.instancesPage.comfy : t.instancesPage.compact }}
+        </button>
+        <ColumnPicker v-if="!isMobile" :columns="cols" />
+      </div>
     </div>
 
-    <div class="card table">
+    <div v-if="!isMobile" class="card table">
       <div class="table-head cols" :style="{ gridTemplateColumns: cols.template.value }">
         <span v-for="c in cols.visible.value" :key="c.key" class="th"
               :class="{ table__right: c.key === 'actions' }"
@@ -490,6 +494,116 @@ const bootTone = (i: Instance) =>
                   :action-label="t.instancesPage.clearFilter" @action="state.stateFilter = 'all'" />
     </div>
 
+    <!-- 移动端专属实例卡片流：PC 表格分支完全独立，避免改坏桌面端列宽拖拽与密度 -->
+    <div v-else class="m-insts">
+      <div v-if="showSkeleton" class="card"><SkeletonRows :rows="5" :height="68" /></div>
+
+      <template v-else v-for="(g, gi) in groups" :key="g.account?.id ?? gi">
+        <button v-if="g.account" class="card group m-group" @click="toggleGroup(g.account.id)">
+          <span class="group__bar" :style="{ background: acctColor(g.account.colorIndex) }" />
+          <span class="group__caret">{{ g.open ? '▼' : '▶' }}</span>
+          <span class="mono group__code" :style="{ color: acctColor(g.account.colorIndex) }">{{ g.account.code }}</span>
+          <span class="t-xs m-group__alias">{{ g.account.alias }}</span>
+          <span class="group__spacer" />
+          <span class="mono t-2xs dim-3">
+            {{ t.instancesPage.groupStats(g.rows.length, g.rows.filter(i => i.state === 'RUNNING').length, g.rows.filter(i => i.state === 'STOPPED').length) }}
+          </span>
+        </button>
+
+        <div v-if="g.open" class="m-cards">
+          <article v-for="i in g.rows" :key="i.id" class="card m-card"
+                   :class="{ 'is-selected': state.selection.has(i.id), 'is-dimmed': i.state === 'TERMINATING' || i.state === 'TERMINATED' }">
+            <span class="acct-bar" :style="{ background: acctColor(accountById(i.accountId).colorIndex) }" />
+            <span v-if="state.selection.has(i.id)" class="sel-bar" />
+
+            <header class="m-card__head">
+              <label v-if="state.options.allowBulk" class="m-card__check" @click.stop>
+                <input type="checkbox" :checked="state.selection.has(i.id)" @change="toggleSelection(i.id)"
+                       :aria-label="t.instancesPage.select(i.name)" />
+              </label>
+
+              <div class="m-card__title-wrap">
+                <input v-if="editingName === i.id" class="name-edit" maxlength="255"
+                       :value="nameDraft" @click.stop
+                       @input="nameDraft = ($event.target as HTMLInputElement).value"
+                       @keydown.enter.stop.prevent="saveName(i)"
+                       @keydown.esc.stop.prevent="editingName = ''"
+                       @blur="saveName(i)" />
+                <div v-else class="m-card__name-row">
+                  <button class="name m-card__name" :class="{ 'is-terminated': i.state === 'TERMINATED' }"
+                          @click="openDrawer({ kind: 'instance', id: i.id, tab: 'overview' })">{{ i.name }}</button>
+                  <button v-if="canRename(i)" class="m-card__edit"
+                          :title="t.instancesPage.renameTitle" :aria-label="t.instancesPage.rename"
+                          @click.stop="startRename(i)">✎</button>
+                </div>
+                <div class="m-card__sub">
+                  <AccountChip :account="accountById(i.accountId)" />
+                  <span class="mono t-2xs dim-3">{{ i.region }} · {{ i.ad }}</span>
+                </div>
+              </div>
+
+              <StateBadge :state="i.state" :anomaly="i.anomaly" :settled="!!i.settledAt"
+                          :static-dot="isTransitional(i.state) && !pulseBudget.has(i.id)" />
+            </header>
+
+            <div class="m-card__ip" :class="{ 'is-fresh': i.settledAt, 'is-changed': i.previousIp }">
+              <div class="ip__v">
+                <span class="mono t-sm"><MaskedText :value="i.publicIp" kind="ip" :plain="ipsRevealed" /></span>
+                <span v-if="i.previousIp" class="ip__old mono t-2xs">
+                  {{ t.instancesPage.previous }} <MaskedText :value="i.previousIp" kind="ip" :plain="ipsRevealed" />
+                </span>
+                <span v-if="i.ipv6.length || extraIpCount(i)" class="ip__v6 mono t-2xs" :title="ipTitle(i)">
+                  <span v-if="i.ipv6.length" class="ip__v6-addr"><MaskedText :value="i.ipv6[0]" kind="ip" :plain="ipsRevealed" /></span>
+                  <span v-if="extraIpCount(i)" class="ip__v6-more">+{{ extraIpCount(i) }}</span>
+                </span>
+              </div>
+              <button v-if="i.publicIp && i.publicIp !== '—'" class="icon-btn m-card__copy"
+                      :title="t.instancesPage.copyIp" :aria-label="t.instancesPage.copyIp"
+                      @click.stop="copyIp(i.publicIp)">⧉</button>
+            </div>
+
+            <div class="m-card__specs mono t-2xs dim">
+              <span>{{ i.shape }}</span>
+              <span>{{ i.ocpu }}C · {{ i.memGb }}G<template v-if="baselineText(i.baseline)"> · <span class="burst-tag">{{ baselineText(i.baseline) }}</span></template></span>
+              <span v-if="i.bootGb > 0" :style="{ color: bootTone(i) }">{{ i.bootGb }} GB (VPU {{ i.vpu }})</span>
+              <span v-if="instanceUptime(i).text !== '—'">
+                <template v-if="instanceUptime(i).approx">~</template>{{ instanceUptime(i).text }}
+              </span>
+            </div>
+
+            <div class="m-card__note">
+              <input v-if="editingNote === i.id" ref="noteInput" class="note-edit" maxlength="500"
+                     :value="noteDraft" @click.stop
+                     @input="noteDraft = ($event.target as HTMLInputElement).value"
+                     @keydown.enter.stop.prevent="saveNote(i)"
+                     @keydown.esc.stop.prevent="editingNote = ''"
+                     @blur="saveNote(i)" />
+              <button v-else class="note-view m-card__note-btn" :class="{ 'is-empty': !i.note }"
+                      @click.stop="startNote(i)">
+                {{ i.note || `＋ ${t.instancesPage.addNote}` }}
+              </button>
+            </div>
+
+            <footer class="m-card__foot">
+              <button class="btn btn--sm m-card__detail"
+                      @click="openDrawer({ kind: 'instance', id: i.id, tab: 'overview' })">
+                {{ t.rowActions.viewDetails }}
+              </button>
+              <InstanceRowActions :instance="i" />
+            </footer>
+
+            <span v-if="isTransitional(i.state)" class="row-progress"><span /></span>
+            <span v-if="i.settledAt" class="row-sweep"><span /></span>
+          </article>
+        </div>
+      </template>
+
+      <div v-if="!showSkeleton && !filteredInstances.length" class="card">
+        <EmptyState :title="t.instancesPage.emptyFiltered"
+                    :action-label="t.instancesPage.clearFilter" @action="state.stateFilter = 'all'" />
+      </div>
+    </div>
+
     <!-- 批量操作条：批量终止不提供（§4.4.1） -->
     <Transition name="scrim">
       <div v-if="state.selection.size && state.options.allowBulk" class="bulk glass">
@@ -556,8 +670,9 @@ const bootTone = (i: Instance) =>
 .ip__copy:focus-visible { opacity: 1; }
 
 .toolbar { display: flex; align-items: center; gap: 8px; margin-bottom: 14px; flex-wrap: wrap; }
+.toolbar__filters, .toolbar__tools { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .toolbar__spacer { flex: 1 1 auto; }
-.head-actions { display: flex; align-items: center; gap: 10px; }
+.head-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .offline {
   font-size: 11px; padding: 3px 9px; border-radius: var(--radius-full);
   border: 1px solid var(--warning); background: var(--warning-soft); color: var(--warning);
@@ -660,4 +775,74 @@ const bootTone = (i: Instance) =>
 /* §9 响应式 */
 /* 窄屏隐藏哪些列由 columns.ts 的 minViewport 决定，不再走媒体查询。
    两套规则并存时，CSS 藏掉一列而 grid 模板里那一格还在，整行就会错位。 */
+
+/* ---- 移动端专属实例卡片 ---- */
+.m-insts { display: flex; flex-direction: column; gap: 10px; }
+.m-group { border-radius: var(--radius-md); overflow: hidden; padding-right: 14px; }
+.m-group__alias { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.m-cards { display: flex; flex-direction: column; gap: 10px; }
+
+.m-card {
+  position: relative; overflow: hidden;
+  padding: 12px 14px 12px 17px;
+  display: flex; flex-direction: column; gap: 10px;
+}
+.m-card__head { display: flex; align-items: flex-start; gap: 10px; }
+.m-card__check { display: flex; align-items: center; padding-top: 2px; flex: 0 0 auto; }
+.m-card__check input { accent-color: var(--accent); width: 18px; height: 18px; cursor: pointer; }
+.m-card__title-wrap { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 5px; }
+.m-card__name-row { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.m-card__name { font-size: 14px; font-weight: 600; text-align: left; }
+.m-card__edit {
+  flex: 0 0 auto; width: 26px; height: 26px; padding: 0;
+  border: 0; border-radius: var(--radius-sm); background: transparent;
+  color: var(--text-tertiary); font-size: 12px; cursor: pointer;
+}
+.m-card__sub { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+
+.m-card__ip {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 8px 10px; border-radius: var(--radius-md);
+  background: var(--bg-inset); border: 1px solid var(--border-subtle);
+}
+.m-card__ip.is-changed .ip__v { color: var(--accent); }
+.m-card__copy { flex: 0 0 auto; }
+
+.m-card__specs { display: flex; flex-wrap: wrap; gap: 4px 10px; line-height: 18px; }
+
+.m-card__note-btn { opacity: 1; padding: 4px 8px; background: var(--bg-inset); border-radius: var(--radius-sm); }
+.m-card__note-btn.is-empty { opacity: 0.65; }
+
+.m-card__foot {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding-top: 8px; border-top: 1px solid var(--border-subtle);
+}
+.m-card__detail { height: 34px; padding: 0 12px; }
+
+/* 触屏设备去掉纯 hover 依赖 */
+@media (hover: none) {
+  .ip__copy, .name__edit, .note-view.is-empty { opacity: 0.8; }
+}
+
+@media (max-width: 767px) {
+  .head-actions { justify-content: flex-end; }
+  .head-actions .btn { flex: 1 1 auto; }
+  .toolbar { flex-direction: column; align-items: stretch; gap: 8px; }
+  .toolbar__filters {
+    flex-wrap: nowrap; overflow-x: auto; -webkit-overflow-scrolling: touch;
+    scrollbar-width: none; padding-bottom: 2px;
+  }
+  .toolbar__filters::-webkit-scrollbar { display: none; }
+  .toolbar__filters .pill { flex: 0 0 auto; white-space: nowrap; }
+  .toolbar__spacer { display: none; }
+  .toolbar__tools { justify-content: flex-start; }
+
+  .bulk {
+    left: 12px; right: 12px; transform: none;
+    bottom: calc(12px + env(safe-area-inset-bottom, 0px));
+    flex-wrap: wrap; gap: 8px; padding: 10px 12px;
+  }
+  .bulk__sep { display: none; }
+  .bulk__close { margin-left: auto; width: 30px; height: 30px; }
+}
 </style>

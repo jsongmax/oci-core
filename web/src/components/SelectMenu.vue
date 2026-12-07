@@ -56,6 +56,8 @@ function place() {
   if (!t || !p) return
   const r = t.getBoundingClientRect()
   const h = p.offsetHeight
+  const maxW = Math.max(120, window.innerWidth - MARGIN * 2)
+  const w = Math.min(Math.max(r.width, p.offsetWidth), maxW)
 
   let top = r.bottom + GAP
   // 下面放不下就翻到上方。列表长的时候这一步很关键，
@@ -63,7 +65,8 @@ function place() {
   if (top + h > window.innerHeight - MARGIN) {
     top = Math.max(MARGIN, r.top - GAP - h)
   }
-  pos.value = { top, left: r.left, width: r.width }
+  const left = Math.max(MARGIN, Math.min(r.left, window.innerWidth - w - MARGIN))
+  pos.value = { top, left, width: Math.min(r.width, maxW) }
 }
 
 async function toggle() {
@@ -128,7 +131,7 @@ onBeforeUnmount(() => {
 
 <template>
   <button ref="triggerEl" type="button" class="sm__trigger" :class="{ 'is-open': open }"
-          :style="{ minWidth: `${minWidth}px` }" :disabled="disabled"
+          :style="{ minWidth: `min(${minWidth}px, 100%)` }" :disabled="disabled"
           :aria-label="ariaLabel || undefined"
           aria-haspopup="listbox" :aria-expanded="open" @click="toggle()">
     <span v-if="selected?.dot" class="sm__dot" :style="{ background: selected.dot }" />
@@ -183,7 +186,7 @@ onBeforeUnmount(() => {
    上限是确认对话框（50）：弹确认时该由对话框盖住下拉，不能反过来。 */
 .sm__scrim { position: fixed; inset: 0; z-index: 48; }
 .sm__panel {
-  position: fixed; z-index: 49; max-height: 320px; overflow-y: auto;
+  position: fixed; z-index: 49; max-height: 320px; max-width: calc(100vw - 16px); overflow-y: auto;
   padding: 6px; border-radius: var(--radius-md);
   border: 1px solid var(--border-default); background: var(--bg-elevated);
   box-shadow: var(--shadow-3);
@@ -203,4 +206,9 @@ onBeforeUnmount(() => {
 .sm__option-label { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .sm__check { flex: 0 0 auto; font-size: 11px; }
 .sm__empty { padding: 12px 10px; font-size: 12px; color: var(--text-tertiary); }
+
+@media (max-width: 767px) {
+  .sm__trigger { height: 36px; font-size: 13px; }
+  .sm__option { min-height: 40px; font-size: 13px; }
+}
 </style>

@@ -613,6 +613,7 @@ watch(active, tab => { if (tab === 'audit') void loadAudit() })
         <EmptyState v-else-if="audit.length === 0" :title="t.settingsPage.noAudit"
                     :sub="t.settingsPage.noAuditBody" />
         <template v-else>
+          <div class="table-scroll"><div class="table-scroll__inner" style="min-width: 780px">
           <div class="head cols-audit">
             <span>{{ t.settingsPage.colTime }}</span><span>{{ t.settingsPage.colAction }}</span><span>{{ t.settingsPage.colAccount }}</span><span>{{ t.settingsPage.colTarget }}</span><span>{{ t.settingsPage.colDetail }}</span><span>{{ t.settingsPage.colIp }}</span><span>{{ t.settingsPage.colResult }}</span>
           </div>
@@ -628,6 +629,7 @@ watch(active, tab => { if (tab === 'audit') void loadAudit() })
               {{ r.result === 'ok' ? t.settingsPage.ok : t.settingsPage.failed }}
             </span>
           </div>
+          </div></div>
 
           <div class="more">
             <button v-if="auditMore" class="btn btn--sm" :disabled="auditLoading"
@@ -704,6 +706,17 @@ watch(active, tab => { if (tab === 'audit') void loadAudit() })
   display: flex;
   gap: 8px;
   margin-bottom: 12px;
+  flex-wrap: wrap;
+}
+
+@media (max-width: 767px) {
+  .pad { padding: 14px; }
+  .form, .sub-form { max-width: none; }
+  .chk { flex-direction: column; align-items: stretch; gap: 10px; padding: 14px; }
+  .chk__select { width: 100%; }
+  .chk__select :deep(.sm__trigger) { width: 100%; }
+  .cols-accent { grid-template-columns: 1fr auto auto; padding: 10px 14px; }
+  .cols-accent > span:nth-child(4) { display: none; }
 }
 
 </style>

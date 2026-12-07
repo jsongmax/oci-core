@@ -23,4 +23,10 @@ const emit = defineEmits<{ 'update:active': [string] }>()
 }
 .tabs__tab:hover { color: var(--text-primary); }
 .tabs__tab.is-active { color: var(--text-primary); font-weight: 600; border-bottom-color: var(--accent); }
+
+@media (max-width: 767px) {
+  .tabs { padding: 0 12px; -webkit-overflow-scrolling: touch; scrollbar-width: none; }
+  .tabs::-webkit-scrollbar { display: none; }
+  .tabs__tab { height: 42px; padding: 0 12px; }
+}
 </style>

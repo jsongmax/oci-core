@@ -85,6 +85,7 @@ OCI Core is a lightweight, single-binary, self-hosted web control panel designed
 - **Remote console**: Generates serial console and VNC tunnel connection strings (accepts user public keys only; never stores private keys).
 - **Dedicated proxy pool**: Batch-import proxies in four common formats, test liveness and latency, and enforce strict 1:1 proxy-to-account egress binding (used from the very first connectivity check).
 - **Notifications & i18n**: Supports Telegram, WeCom, DingTalk, Email, and Webhook channels with a per-event subscription matrix; full Simplified Chinese and English UI/API localization with an independent notification language setting.
+- **Responsive desktop & mobile UI**: Preserves the high-density desktop console while adapting automatically for tablets and phones with a slide-over navigation drawer, full-screen detail drawers, touch-friendly mobile card views for high-frequency pages (instances, public/reserved IPs, accounts, overview), and intact L2/L3 safety confirmation gates.
 
 ---
 

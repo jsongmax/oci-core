@@ -1,6 +1,7 @@
 /* §5 设计令牌 —— 唯一色值来源，组件内禁止硬编码色值 */
 :root,
 :root[data-theme='dark'] {
+  color-scheme: dark;
   --bg-base: #0a0b0f;
   --bg-surface: #12141a;
   --bg-elevated: #1a1d26;
@@ -52,6 +53,7 @@
 }
 
 :root[data-theme='light'] {
+  color-scheme: light;
   --bg-base: #f7f8fa;
   --bg-surface: #ffffff;
   --bg-elevated: #ffffff;

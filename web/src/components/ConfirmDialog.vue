@@ -61,28 +61,37 @@ function commit() {
 <style scoped>
 .scrim {
   position: fixed; inset: 0; z-index: 50; display: flex; align-items: center; justify-content: center;
+  padding: 16px;
   background: var(--scrim); backdrop-filter: blur(3px);
 }
 .dlg {
-  width: 480px; padding: 24px; border-radius: var(--radius-xl);
+  width: 480px; max-width: 100%; max-height: 90dvh; overflow-y: auto;
+  padding: 24px; border-radius: var(--radius-xl);
   border: 1px solid var(--border-default); background: var(--bg-elevated);
   box-shadow: var(--shadow-4); animation: pop var(--dur-normal) var(--ease-spring);
 }
 .dlg--l3 { border-color: var(--danger); box-shadow: var(--shadow-4), var(--glow-danger); }
-.dlg__title { margin: 0; font-size: 20px; line-height: 28px; font-weight: 600; }
+.dlg__title { margin: 0; font-size: 20px; line-height: 28px; font-weight: 600; word-break: break-word; }
 .dlg--l3 .dlg__title { color: var(--danger); }
-.dlg__body { margin: 10px 0 0; font-size: 13px; color: var(--text-secondary); }
+.dlg__body { margin: 10px 0 0; font-size: 13px; color: var(--text-secondary); word-break: break-word; }
 .dlg__losses {
   margin-top: 14px; padding: 14px; border-radius: var(--radius-md);
   background: var(--bg-inset); border: 1px solid var(--border-subtle);
 }
 .dlg__losses-head { margin: 0 0 8px; font-size: 12px; color: var(--text-secondary); }
 .dlg__losses ul { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 5px; }
-.dlg__losses li { display: flex; gap: 8px; font-size: 12px; }
+.dlg__losses li { display: flex; gap: 8px; font-size: 12px; word-break: break-all; }
 .dlg__losses li > span:first-child { color: var(--danger); }
-.dlg__label { display: block; margin-top: 14px; font-size: 12px; color: var(--text-secondary); }
+.dlg__label { display: block; margin-top: 14px; font-size: 12px; color: var(--text-secondary); word-break: break-word; }
 .dlg__noun { color: var(--text-primary); }
 .dlg__input { width: 100%; margin-top: 6px; height: 38px; }
 .dlg__input.is-match { border-color: var(--success); }
-.dlg__foot { margin-top: 20px; display: flex; justify-content: flex-end; gap: 10px; }
+.dlg__foot { margin-top: 20px; display: flex; justify-content: flex-end; gap: 10px; flex-wrap: wrap; }
+
+@media (max-width: 480px) {
+  .dlg { padding: 20px 18px; border-radius: var(--radius-lg); }
+  .dlg__title { font-size: 18px; line-height: 24px; }
+  .dlg__foot { flex-direction: column-reverse; }
+  .dlg__foot .btn { width: 100%; }
+}
 </style>

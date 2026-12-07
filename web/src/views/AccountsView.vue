@@ -10,6 +10,7 @@ import MaskedText from '@/components/MaskedText.vue'
 import EmptyState from '@/components/EmptyState.vue'
 import SkeletonRows from '@/components/SkeletonRows.vue'
 import LoadingBar from '@/components/LoadingBar.vue'
+import { isMobile } from '@/lib/columns'
 
 const { state, openDrawer } = useStore()
 
@@ -79,6 +80,8 @@ const view = ref<AccountView>(
   (localStorage.getItem('oci.accountView') as AccountView) ?? 'card'
 )
 watch(view, v => localStorage.setItem('oci.accountView', v))
+/** 移动端强制使用卡片视图，不动用户在桌面端持久化的 oci.accountView 偏好 */
+const effectiveView = computed<AccountView>(() => (isMobile.value ? 'card' : view.value))
 </script>
 
 <template>
@@ -89,7 +92,7 @@ watch(view, v => localStorage.setItem('oci.accountView', v))
         <p class="page-sub">{{ summary }}</p>
       </div>
       <div class="head-actions">
-        <div class="segmented" role="group" :aria-label="t.accountsPage.viewSwitch">
+        <div v-if="!isMobile" class="segmented" role="group" :aria-label="t.accountsPage.viewSwitch">
           <button class="segmented__btn" :class="{ 'is-on': view === 'card' }"
                   :aria-pressed="view === 'card'" @click="view = 'card'">{{ t.accountsPage.cards }}</button>
           <button class="segmented__btn" :class="{ 'is-on': view === 'list' }"
@@ -102,7 +105,7 @@ watch(view, v => localStorage.setItem('oci.accountView', v))
 
     <!-- 首次加载：按当前视图画骨架，而不是先闪一下「还没有接入任何账号」 -->
     <template v-if="state.loading && !state.accounts.length">
-      <div v-if="view === 'card'" class="grid" aria-busy="true">
+      <div v-if="effectiveView === 'card'" class="grid" aria-busy="true">
         <div v-for="n in 3" :key="n" class="card sk-acct">
           <span class="sk-acct__bar" />
           <div class="sk-acct__body">
@@ -120,7 +123,7 @@ watch(view, v => localStorage.setItem('oci.accountView', v))
                 :sub="t.accountsPage.emptySub" :action-label="t.accountsPage.addFirst"
                 @action="openDrawer({ kind: 'add-account' })" />
 
-    <div v-else-if="view === 'card'" class="grid reveal">
+    <div v-else-if="effectiveView === 'card'" class="grid reveal">
       <article v-for="a in state.accounts" :key="a.id" class="card acct"
                :class="{ 'is-error': a.status === 'error', 'is-disabled': a.status === 'disabled' }"
                :style="{ '--c': acctColor(a.colorIndex) }"
@@ -337,7 +340,7 @@ watch(view, v => localStorage.setItem('oci.accountView', v))
   .acols { grid-template-columns: minmax(190px, 1.6fr) minmax(140px, 1fr) minmax(130px, 1fr) 44px; }
 }
 
-.grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(340px, 1fr)); gap: 16px; }
+.grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(340px, 100%), 1fr)); gap: 16px; }
 /* 账号卡骨架：左侧身份色条位置留一条灰，其余按卡片的几行文字排 */
 .sk-acct { display: flex; overflow: hidden; min-height: 150px; }
 .sk-acct__bar { width: 4px; flex: 0 0 auto; background: var(--bg-inset); }
@@ -391,6 +394,16 @@ watch(view, v => localStorage.setItem('oci.accountView', v))
 .acct__quota .mono { text-align: right; }
 .acct__foot {
   margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border-subtle);
-  display: flex; align-items: center; gap: 7px; font-size: 12px;
+  display: flex; align-items: center; gap: 7px; font-size: 12px; flex-wrap: wrap;
+}
+
+@media (max-width: 767px) {
+  .head-actions { justify-content: flex-end; }
+  .head-actions .btn { width: 100%; }
+  .acct__body { padding: 14px 16px; }
+  .acct__errbar { margin: -14px -16px 12px; padding: 7px 16px; }
+  .acct__menu { width: 32px; height: 32px; display: inline-flex; align-items: center; justify-content: center; border-radius: var(--radius-sm); }
+  .acct__quota { grid-template-columns: 60px minmax(48px, 1fr) auto; gap: 8px; }
+  .acct__stats { gap: 16px; justify-content: space-between; }
 }
 </style>

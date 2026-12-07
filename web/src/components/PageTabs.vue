@@ -14,4 +14,13 @@ const emit = defineEmits<{ 'update:active': [string] }>()
 
 <style scoped>
 .ptabs { display: flex; gap: 6px; margin-bottom: 16px; flex-wrap: wrap; }
+
+@media (max-width: 767px) {
+  .ptabs {
+    flex-wrap: nowrap; overflow-x: auto; -webkit-overflow-scrolling: touch;
+    scrollbar-width: none; padding-bottom: 2px;
+  }
+  .ptabs::-webkit-scrollbar { display: none; }
+  .ptabs .pill { flex: 0 0 auto; white-space: nowrap; }
+}
 </style>
