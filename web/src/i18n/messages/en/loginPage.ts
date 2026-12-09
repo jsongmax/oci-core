@@ -1,0 +1,32 @@
+import type { TopicMessages } from '../loginPage'
+
+export const en: TopicMessages = {
+  usernameRequired: 'Enter a username',
+  passwordTooShort: 'The password must be at least 10 characters',
+  passwordMismatch: 'The passwords don\'t match',
+  credentialsRequired: 'Username and password are required',
+  totpEnabled: '2FA enabled',
+  codeReused: 'This code was already used. Wait for your authenticator to show the next one.',
+  skippedTitle: '2FA skipped',
+  skippedBody: 'We strongly recommend setting it up later in Settings → Account security.',
+  setupTitle: 'Initial setup',
+  setupSub: 'Create the admin account. The password must be at least 10 characters.',
+  setupToken: 'Setup token',
+  setupTokenPlaceholder: 'Paste token from server log or data/setup.token',
+  setupTokenHint: 'Required when listening publicly or when OCICORE_SETUP_TOKEN is configured.',
+  setupTokenRequired: 'Enter the setup token',
+  username: 'Username',
+  password: 'Password',
+  passwordConfirm: 'Confirm password',
+  creating: 'Creating…',
+  createAccount: 'Create account',
+  signingIn: 'Signing in…',
+  signIn: 'Sign in',
+  enrollTitle: 'Set up two-factor authentication',
+  enrollSub: 'Scan the QR code with an authenticator app, then enter the code it shows. If you can\'t scan, type in the key below.',
+  enrollQr: '2FA setup QR code',
+  openInApp: 'Open in an authenticator on this device',
+  enrollLater: 'Set up later',
+  totpTitle: 'Enter 2FA code',
+  totpSub: 'The 6-digit code from your authenticator app; submits automatically when complete'
+}

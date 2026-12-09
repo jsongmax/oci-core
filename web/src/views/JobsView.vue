@@ -10,7 +10,7 @@ import { t, intlLocale } from '@/i18n'
 import { computed, ref } from 'vue'
 import { useStore } from '@/store'
 import { relativeTime } from '@/lib/adapt'
-import { now } from '@/lib/clock'
+import { useSecondTicker } from '@/lib/clock'
 import type { JobDTO, JobStatus } from '@/api/types'
 import SectionCard from '@/components/SectionCard.vue'
 import EmptyState from '@/components/EmptyState.vue'
@@ -18,8 +18,9 @@ import SkeletonRows from '@/components/SkeletonRows.vue'
 import AccountChip from '@/components/AccountChip.vue'
 
 const {
-  state, accountById, openDrawer, cancelJob, removeJob, clearFinishedJobs, loadJobs, activeJobCount, ask
+  state, accountById, matchesGlobalFilters, openDrawer, cancelJob, removeJob, clearFinishedJobs, loadJobs, activeJobCount, ask
 } = useStore()
+const secNow = useSecondTicker()
 
 type Filter = 'all' | 'active' | 'failed' | 'done'
 const filter = ref<Filter>('all')
@@ -38,14 +39,18 @@ const KIND_ICON: Record<string, string> = {
 
 const isActive = (j: JobDTO) => j.status === 'queued' || j.status === 'running'
 
+const scopedJobs = computed(() =>
+  state.jobs.filter(j => matchesGlobalFilters(j.accountId))
+)
+
 const counts = computed(() => ({
-  all: state.jobs.length,
-  active: activeJobCount.value,
-  failed: state.jobs.filter(j => j.status === 'failed' || j.status === 'interrupted').length,
-  done: state.jobs.filter(j => j.status === 'succeeded').length
+  all: scopedJobs.value.length,
+  active: scopedJobs.value.filter(isActive).length,
+  failed: scopedJobs.value.filter(j => j.status === 'failed' || j.status === 'interrupted').length,
+  done: scopedJobs.value.filter(j => j.status === 'succeeded').length
 }))
 
-const list = computed(() => state.jobs.filter(j => {
+const list = computed(() => scopedJobs.value.filter(j => {
   switch (filter.value) {
     case 'active': return isActive(j)
     case 'failed': return j.status === 'failed' || j.status === 'interrupted'
@@ -72,7 +77,7 @@ function toggle(j: JobDTO): void {
 /** 已用时长。进行中的读全局时钟，结束的用结束时刻。 */
 function duration(j: JobDTO): string {
   if (!j.startedAt) return ''
-  const end = j.finishedAt ? Date.parse(j.finishedAt) : Math.max(now.value, Date.now())
+  const end = j.finishedAt ? Date.parse(j.finishedAt) : Math.max(secNow.value, Date.now())
   const sec = Math.max(0, Math.round((end - Date.parse(j.startedAt)) / 1000))
   if (sec < 60) return t.jobsPage.durS(sec)
   const min = Math.floor(sec / 60)
@@ -228,7 +233,7 @@ function askClear() {
 .job__main { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
 .job__line1 { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .job__line2 { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; min-width: 0; }
-.job__title { font-size: var(--t-sm, 13px); font-weight: 600; }
+.job__title { font-size: 13px; font-weight: 600; }
 .job__status { font-weight: 600; white-space: nowrap; }
 .job__summary { color: var(--text-secondary); }
 /* 错误原文可能很长，截断而不是撑破整行；展开后有完整内容 */

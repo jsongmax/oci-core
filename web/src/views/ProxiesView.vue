@@ -15,6 +15,7 @@ import { t } from '@/i18n'
 import { computed, onMounted, ref, watch } from 'vue'
 import { useStore } from '@/store'
 import { acctColor } from '@/lib/format'
+import { mask } from '@/lib/mask'
 import { relativeTime } from '@/lib/adapt'
 import {
   proxies as proxyApi, errorText,
@@ -29,7 +30,7 @@ import AccountChip from '@/components/AccountChip.vue'
 import MaskedText from '@/components/MaskedText.vue'
 import SelectMenu from '@/components/SelectMenu.vue'
 
-const { state, accountById, ask, toast, toastError } = useStore()
+const { state, accountById, matchesGlobalFilters, ask, toast, toastError } = useStore()
 
 const list = ref<ProxyDTO[]>([])
 const bindings = ref<Record<string, string>>({})
@@ -172,9 +173,11 @@ async function bind(accountId: string, proxyId: string) {
 }
 
 function remove(p: ProxyDTO) {
+  const rawName = p.label || display(p)
+  const shownName = !p.label && state.privacyMode ? mask(rawName, 'hostport') : rawName
   ask({
     level: 2,
-    title: t.addAcctProxy.px.deleteTitle(p.label || display(p)),
+    title: t.addAcctProxy.px.deleteTitle(shownName),
     body: t.addAcctProxy.px.deleteBody,
     okLabel: t.common.delete,
     onConfirm: async () => {
@@ -227,6 +230,10 @@ function everWorked(p: ProxyDTO): boolean {
 
 const usableAccounts = computed(() =>
   state.accounts.filter(a => a.status !== 'disabled'))
+const visibleAccounts = computed(() =>
+  usableAccounts.value.filter(a => matchesGlobalFilters(a.id, a.regions)))
+const boundProxy = (accountId: string) =>
+  list.value.find(p => p.id === bindings.value[accountId])
 
 const okCount = computed(() => list.value.filter(p => p.lastStatus === 'ok').length)
 const boundCount = computed(() => Object.keys(bindings.value).length)
@@ -322,7 +329,7 @@ const directCount = computed(() => usableAccounts.value.length - boundCount.valu
         <span v-else class="px__lat" />
 
         <span v-if="boundTo[p.id]" class="px__bound">
-          <AccountChip :account="accountById(boundTo[p.id])" />
+          <AccountChip :account="accountById(boundTo[p.id] ?? '')" />
         </span>
         <span v-else class="t-2xs dim-3 px__bound">{{ t.addAcctProxy.px.unboundTag }}</span>
 
@@ -345,17 +352,17 @@ const directCount = computed(() => usableAccounts.value.length - boundCount.valu
     <!-- 分配矩阵 -->
     <SectionCard :title="t.addAcctProxy.px.assignTitle"
                  :note="t.addAcctProxy.px.assignNote">
-      <EmptyState v-if="usableAccounts.length === 0" icon="⬡" :title="t.addAcctProxy.px.noAccounts"
+      <EmptyState v-if="visibleAccounts.length === 0" icon="⬡" :title="t.addAcctProxy.px.noAccounts"
                   :sub="t.addAcctProxy.px.noAccountsSub" />
 
-      <div v-for="a in usableAccounts" v-else :key="a.id" class="asg">
+      <div v-for="a in visibleAccounts" v-else :key="a.id" class="asg">
         <span class="asg__bar" :style="{ background: acctColor(a.colorIndex) }" />
         <AccountChip :account="a" variant="full" />
 
         <span class="asg__spacer" />
 
-        <span v-if="bindings[a.id]" class="mono t-2xs dim-3 asg__cur">
-          {{ display(list.find(p => p.id === bindings[a.id])!) }}
+        <span v-if="boundProxy(a.id)" class="mono t-2xs dim-3 asg__cur">
+          <MaskedText :value="display(boundProxy(a.id)!)" kind="hostport" />
         </span>
         <span v-else class="t-2xs dim-3 asg__cur">{{ t.addAcctProxy.px.directShort }}</span>
 
@@ -399,7 +406,7 @@ const directCount = computed(() => usableAccounts.value.length - boundCount.valu
 /* 停用的压暗但不隐藏——藏起来用户会以为被删了 */
 .px.is-off { opacity: 0.5; }
 .px__dot { width: 7px; height: 7px; border-radius: var(--radius-full); flex: 0 0 auto; }
-.px__status { font-size: var(--t-2xs); font-weight: 600; width: 44px; flex: 0 0 auto; }
+.px__status { font-size: 11px; font-weight: 600; width: 44px; flex: 0 0 auto; }
 .px__label {
   width: 110px; flex: 0 0 auto; font-size: 13px;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;

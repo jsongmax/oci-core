@@ -8,10 +8,10 @@
     "build": "vue-tsc --noEmit && vite build",
     "preview": "vite preview",
     "typecheck": "vue-tsc --noEmit",
+    "test": "node scripts/run-tests.mjs",
     "build:demo": "vue-tsc --noEmit && vite build --mode demo --outDir dist-demo --emptyOutDir"
   },
   "dependencies": {
-    "echarts": "5.6.0",
     "qrcode-generator": "2.0.4",
     "vue": "^3.5.13",
     "vue-router": "^4.5.0"

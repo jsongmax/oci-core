@@ -1,13 +1,15 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent } from 'vue'
+import { computed, defineAsyncComponent, onMounted, onUnmounted } from 'vue'
 import { useRoute } from 'vue-router'
+import { useStore } from '@/store'
 import AppSidebar from '@/components/AppSidebar.vue'
 import AppTopBar from '@/components/AppTopBar.vue'
-import CommandPalette from '@/components/CommandPalette.vue'
-import ConfirmDialog from '@/components/ConfirmDialog.vue'
-import DangerTotpPrompt from '@/components/DangerTotpPrompt.vue'
 import ToastHost from '@/components/ToastHost.vue'
 import DrawerHost from '@/components/DrawerHost.vue'
+
+const CommandPalette = defineAsyncComponent(() => import('@/components/CommandPalette.vue'))
+const ConfirmDialog = defineAsyncComponent(() => import('@/components/ConfirmDialog.vue'))
+const DangerTotpPrompt = defineAsyncComponent(() => import('@/components/DangerTotpPrompt.vue'))
 
 /** 演示站的顶部提示。正常构建里 VITE_DEMO 是常量 false，这个组件不会被打包。 */
 const DemoBanner = import.meta.env.VITE_DEMO === 'true'
@@ -15,7 +17,18 @@ const DemoBanner = import.meta.env.VITE_DEMO === 'true'
   : null
 
 const route = useRoute()
+const { state } = useStore()
 const bare = computed(() => route.meta.bare === true)
+
+function onPaletteShortcut(e: KeyboardEvent) {
+  if (bare.value) return
+  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+    e.preventDefault()
+    state.paletteOpen = !state.paletteOpen
+  }
+}
+onMounted(() => window.addEventListener('keydown', onPaletteShortcut))
+onUnmounted(() => window.removeEventListener('keydown', onPaletteShortcut))
 </script>
 
 <template>
@@ -38,9 +51,9 @@ const bare = computed(() => route.meta.bare === true)
       </main>
     </div>
     <DrawerHost />
-    <ConfirmDialog />
-    <DangerTotpPrompt />
-    <CommandPalette />
+    <ConfirmDialog v-if="state.confirm" />
+    <DangerTotpPrompt v-if="state.dangerPrompt" />
+    <CommandPalette v-if="state.paletteOpen" />
     <ToastHost />
   </div>
 </template>

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 /** §4.4.1 实例列表：跨账号聚合表格 · 筛选 · 分组 · 密度 · 批量条 */
-import { t } from '@/i18n'
+import { t, intlLocale } from '@/i18n'
 import { computed, nextTick, ref, watch } from 'vue'
 import { useStore, type StateFilter } from '@/store'
 import { acctColor, copy } from '@/lib/format'
@@ -21,7 +21,8 @@ import { useColumns, isMobile, type ColumnDef } from '@/lib/columns'
 const store = useStore()
 const {
   state, accountById, filteredInstances, countByFilter,
-  openDrawer, bulk, toggleSelection, syncNow, toast, toastError
+  openDrawer, bulk, toggleSelection, selectAllAccounts, clearRegionFilter,
+  dismissInstanceError, syncNow, toast, toastError
 } = store
 
 /* ---------- 备注就地编辑 ---------- */
@@ -135,7 +136,27 @@ function ipTitle(i: Instance): string {
 
 /** 复制公网 IP。整行是可点的，按钮必须 @click.stop 才不会顺手打开抽屉。 */
 function copyIp(ip: string) {
-  void copy(ip).then(() => toast({ tone: 'accent', title: t.instancesPage.ipCopied, body: ip }))
+  const shown = state.privacyMode ? maskIP(ip) : ip
+  void copy(ip).then(() => toast({ tone: 'accent', title: t.instancesPage.ipCopied, body: shown }))
+}
+
+const allVisibleSelected = computed(() =>
+  filteredInstances.value.length > 0 &&
+  filteredInstances.value.every(i => state.selection.has(i.id))
+)
+
+function toggleSelectAll() {
+  if (allVisibleSelected.value) {
+    state.selection.clear()
+  } else {
+    filteredInstances.value.forEach(i => state.selection.add(i.id))
+  }
+}
+
+function clearAllFilters() {
+  state.stateFilter = 'all'
+  clearRegionFilter()
+  selectAllAccounts()
 }
 
 const collapsedGroups = ref<Set<string>>(new Set())
@@ -251,7 +272,7 @@ function toggleSort(key: SortKey) {
 const ariaSort = (key: SortKey) =>
   sort.value?.key !== key ? 'none' : sort.value.dir === 1 ? 'ascending' : 'descending'
 
-const collator = new Intl.Collator('zh-CN', { numeric: true, sensitivity: 'base' })
+const collator = computed(() => new Intl.Collator(intlLocale(), { numeric: true, sensitivity: 'base' }))
 
 /**
  * 运行时长按开机时刻比较：越早开机越长。没在跑的实例没有运行时长，
@@ -261,14 +282,15 @@ const startedAt = (i: Instance) =>
   i.state === 'RUNNING' ? Date.parse(i.runningSince ?? i.createdAt) : NaN
 
 function compare(a: Instance, b: Instance, key: SortKey): number {
+  const c = collator.value
   switch (key) {
-    case 'name': return collator.compare(a.name, b.name)
-    case 'state': return collator.compare(a.state, b.state)
-    case 'account': return collator.compare(accountById(a.accountId).code, accountById(b.accountId).code)
-    case 'region': return collator.compare(`${a.region} ${a.ad}`, `${b.region} ${b.ad}`)
-    case 'shape': return collator.compare(a.shape, b.shape) || a.ocpu - b.ocpu || a.memGb - b.memGb
+    case 'name': return c.compare(a.name, b.name)
+    case 'state': return c.compare(a.state, b.state)
+    case 'account': return c.compare(accountById(a.accountId).code, accountById(b.accountId).code)
+    case 'region': return c.compare(`${a.region} ${a.ad}`, `${b.region} ${b.ad}`)
+    case 'shape': return c.compare(a.shape, b.shape) || a.ocpu - b.ocpu || a.memGb - b.memGb
     case 'boot': return a.bootGb - b.bootGb
-    case 'note': return collator.compare(a.note, b.note)
+    case 'note': return c.compare(a.note, b.note)
     case 'uptime': return startedAt(b) - startedAt(a)
   }
 }
@@ -276,6 +298,7 @@ function compare(a: Instance, b: Instance, key: SortKey): number {
 function sortRows(rows: Instance[]): Instance[] {
   const s = sort.value
   if (!s) return rows
+  const c = collator.value
   return [...rows].sort((a, b) => {
     if (s.key === 'uptime') {
       const na = Number.isNaN(startedAt(a))
@@ -284,7 +307,7 @@ function sortRows(rows: Instance[]): Instance[] {
     }
     if (s.key === 'note' && (!a.note || !b.note)) return Number(!a.note) - Number(!b.note)
     // 同值时按名称兜底，免得每次刷新同值的几行互换位置。
-    return s.dir * compare(a, b, s.key) || collator.compare(a.name, b.name)
+    return s.dir * compare(a, b, s.key) || c.compare(a.name, b.name)
   })
 }
 
@@ -366,7 +389,11 @@ const bootTone = (i: Instance) =>
         <span v-for="c in cols.visible.value" :key="c.key" class="th"
               :class="{ table__right: c.key === 'actions' }"
               :aria-sort="SORTABLE.has(c.key) ? ariaSort(c.key as SortKey) : undefined">
-          <template v-if="c.key === 'check'" />
+          <template v-if="c.key === 'check'">
+            <input v-if="state.options.allowBulk && filteredInstances.length > 0" type="checkbox"
+                   :checked="allVisibleSelected" :aria-label="t.instancesPage.selectAll"
+                   @change="toggleSelectAll()" />
+          </template>
           <template v-else-if="c.key === 'actions'">{{ c.label }}</template>
           <template v-else-if="!SORTABLE.has(c.key)">{{ c.label }}</template>
           <button v-else class="th-sort" :class="{ 'is-on': sort?.key === c.key }"
@@ -395,15 +422,16 @@ const bootTone = (i: Instance) =>
         </button>
 
         <TransitionGroup v-if="g.open" name="rows">
-          <div v-for="i in g.rows" :key="i.id" class="table-row cols"
-               :class="{ 'is-selected': state.selection.has(i.id), 'is-dimmed': i.state === 'TERMINATING' || i.state === 'TERMINATED' }"
+          <div v-for="i in g.rows" :key="i.id" class="row-wrap">
+          <div class="table-row cols"
+               :class="{ 'is-selected': state.selection.has(i.id), 'is-dimmed': i.state === 'TERMINATING' || i.state === 'TERMINATED', 'has-err': !!i.lastError }"
                :style="{ height: rowHeight + 'px', gridTemplateColumns: cols.template.value }">
             <span class="acct-bar" :style="{ background: acctColor(accountById(i.accountId).colorIndex) }" />
             <span v-if="state.selection.has(i.id)" class="sel-bar" />
 
             <label class="cell cell--check" :style="{ order: cols.pos('check') }">
-              <input type="checkbox" :checked="state.selection.has(i.id)" @change="toggleSelection(i.id)"
-                     :aria-label="t.instancesPage.select(i.name)" />
+              <input v-if="state.options.allowBulk" type="checkbox" :checked="state.selection.has(i.id)"
+                     @change="toggleSelection(i.id)" :aria-label="t.instancesPage.select(i.name)" />
             </label>
 
             <span class="cell" :style="{ order: cols.pos('state') }">
@@ -444,7 +472,7 @@ const bootTone = (i: Instance) =>
                 <!-- IPv6 动辄 39 个字符，列宽放不下全部：显示第一个，其余数量标在后面，
                      悬停看全部 -->
                 <span v-if="i.ipv6.length || extraIpCount(i)" class="ip__v6 t-2xs" :title="ipTitle(i)">
-                  <span v-if="i.ipv6.length" class="ip__v6-addr"><MaskedText :value="i.ipv6[0]" kind="ip" :plain="ipsRevealed" /></span>
+                  <span v-if="i.ipv6.length" class="ip__v6-addr"><MaskedText :value="i.ipv6[0] ?? ''" kind="ip" :plain="ipsRevealed" /></span>
                   <span v-if="extraIpCount(i)" class="ip__v6-more">+{{ extraIpCount(i) }}</span>
                 </span>
               </span>
@@ -487,11 +515,25 @@ const bootTone = (i: Instance) =>
             <!-- instance-ready 扫光（§7 Tier 3.15） -->
             <span v-if="i.settledAt" class="row-sweep"><span /></span>
           </div>
+          <div v-if="i.lastError" class="row-err" role="alert">
+            <span class="row-err__text">{{ i.lastError }}</span>
+            <button type="button" class="row-err__close" :aria-label="t.instancesPage.dismissError"
+                    @click.stop="dismissInstanceError(i.id)">✕</button>
+          </div>
+          </div>
         </TransitionGroup>
       </template>
 
-      <EmptyState v-if="!filteredInstances.length" :title="t.instancesPage.emptyFiltered"
-                  :action-label="t.instancesPage.clearFilter" @action="state.stateFilter = 'all'" />
+      <template v-if="!showSkeleton && !filteredInstances.length">
+        <EmptyState v-if="state.accounts.length === 0" icon="⬡"
+                    :title="t.instancesPage.emptyNoAccounts" :sub="t.instancesPage.emptyNoAccountsSub"
+                    :action-label="t.instancesPage.addAccount" @action="openDrawer({ kind: 'add-account' })" />
+        <EmptyState v-else-if="state.instances.length === 0" icon="▣"
+                    :title="t.instancesPage.emptyNoInstances" :sub="t.instancesPage.emptyNoInstancesSub"
+                    :action-label="t.instancesPage.create" @action="openDrawer({ kind: 'create-instance' })" />
+        <EmptyState v-else :title="t.instancesPage.emptyFiltered"
+                    :action-label="t.instancesPage.clearFilter" @action="clearAllFilters()" />
+      </template>
     </div>
 
     <!-- 移动端专属实例卡片流：PC 表格分支完全独立，避免改坏桌面端列宽拖拽与密度 -->
@@ -553,7 +595,7 @@ const bootTone = (i: Instance) =>
                   {{ t.instancesPage.previous }} <MaskedText :value="i.previousIp" kind="ip" :plain="ipsRevealed" />
                 </span>
                 <span v-if="i.ipv6.length || extraIpCount(i)" class="ip__v6 mono t-2xs" :title="ipTitle(i)">
-                  <span v-if="i.ipv6.length" class="ip__v6-addr"><MaskedText :value="i.ipv6[0]" kind="ip" :plain="ipsRevealed" /></span>
+                  <span v-if="i.ipv6.length" class="ip__v6-addr"><MaskedText :value="i.ipv6[0] ?? ''" kind="ip" :plain="ipsRevealed" /></span>
                   <span v-if="extraIpCount(i)" class="ip__v6-more">+{{ extraIpCount(i) }}</span>
                 </span>
               </div>
@@ -584,6 +626,12 @@ const bootTone = (i: Instance) =>
               </button>
             </div>
 
+            <div v-if="i.lastError" class="m-card__err" role="alert">
+              <span class="row-err__text">{{ i.lastError }}</span>
+              <button type="button" class="row-err__close" :aria-label="t.instancesPage.dismissError"
+                      @click.stop="dismissInstanceError(i.id)">✕</button>
+            </div>
+
             <footer class="m-card__foot">
               <button class="btn btn--sm m-card__detail"
                       @click="openDrawer({ kind: 'instance', id: i.id, tab: 'overview' })">
@@ -599,8 +647,14 @@ const bootTone = (i: Instance) =>
       </template>
 
       <div v-if="!showSkeleton && !filteredInstances.length" class="card">
-        <EmptyState :title="t.instancesPage.emptyFiltered"
-                    :action-label="t.instancesPage.clearFilter" @action="state.stateFilter = 'all'" />
+        <EmptyState v-if="state.accounts.length === 0" icon="⬡"
+                    :title="t.instancesPage.emptyNoAccounts" :sub="t.instancesPage.emptyNoAccountsSub"
+                    :action-label="t.instancesPage.addAccount" @action="openDrawer({ kind: 'add-account' })" />
+        <EmptyState v-else-if="state.instances.length === 0" icon="▣"
+                    :title="t.instancesPage.emptyNoInstances" :sub="t.instancesPage.emptyNoInstancesSub"
+                    :action-label="t.instancesPage.create" @action="openDrawer({ kind: 'create-instance' })" />
+        <EmptyState v-else :title="t.instancesPage.emptyFiltered"
+                    :action-label="t.instancesPage.clearFilter" @action="clearAllFilters()" />
       </div>
     </div>
 
@@ -612,6 +666,7 @@ const bootTone = (i: Instance) =>
         <button class="btn btn--sm" @click="bulk('start')">{{ t.instancesPage.bulkStart }}</button>
         <button class="btn btn--sm" @click="bulk('stop')">{{ t.instancesPage.bulkStop }}</button>
         <button class="btn btn--sm" @click="bulk('restart')">{{ t.instancesPage.bulkRestart }}</button>
+        <button class="btn btn--sm" @click="bulk('force-restart')">{{ t.instancesPage.bulkForceRestart }}</button>
         <span class="t-2xs dim-3">{{ t.instancesPage.noBulkTerminate }}</span>
         <button class="bulk__close" @click="state.selection.clear()">✕</button>
       </div>
@@ -741,6 +796,23 @@ const bootTone = (i: Instance) =>
 .is-fresh { animation: fade-in var(--dur-slow) var(--ease-decelerate); }
 
 .row-progress { position: absolute; left: 0; right: 0; bottom: 0; height: 2px; overflow: hidden; }
+.row-wrap { display: flex; flex-direction: column; }
+.table-row.has-err { border-bottom-color: transparent; }
+.row-err, .m-card__err {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 6px 16px 6px 44px; border-bottom: 1px solid var(--border-subtle);
+  background: var(--danger-soft); color: var(--danger); font-size: 12px; line-height: 18px;
+}
+.m-card__err {
+  padding: 7px 10px; border-radius: var(--radius-sm);
+  border: 1px solid var(--danger);
+}
+.row-err__text { flex: 1 1 auto; min-width: 0; word-break: break-word; }
+.row-err__close {
+  flex: 0 0 auto; border: 0; background: transparent; color: inherit;
+  opacity: 0.75; cursor: pointer; padding: 0 4px; font-size: 12px;
+}
+.row-err__close:hover { opacity: 1; }
 .row-progress > span { display: block; height: 2px; width: 40%; background: var(--accent); animation: indeterminate 1.4s var(--ease-standard) infinite; }
 .row-sweep { position: absolute; inset: 0; overflow: hidden; pointer-events: none; }
 .row-sweep > span {

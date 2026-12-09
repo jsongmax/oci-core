@@ -9,7 +9,8 @@ import { t } from '@/i18n'
 import { computed, onMounted, ref, watch } from 'vue'
 import { useStore } from '@/store'
 import { acctColor } from '@/lib/format'
-import { storage, errorText, type BootVolumeDTO } from '@/api'
+import { storage, errorText, type VolumeDTO } from '@/api'
+import { isAbortError, useRegionalLoader } from '@/composables/useRegionalLoader'
 import SectionCard from '@/components/SectionCard.vue'
 import PageTabs from '@/components/PageTabs.vue'
 import AccountChip from '@/components/AccountChip.vue'
@@ -27,7 +28,7 @@ const active = ref('boot')
 const boots = computed(() => visibleInstances.value.filter(i => i.state !== 'TERMINATED'))
 const totalGb = computed(() => boots.value.reduce((n, i) => n + i.bootGb, 0))
 
-interface LocatedVolume { accountId: string; region: string; item: BootVolumeDTO }
+interface LocatedVolume { accountId: string; region: string; item: VolumeDTO }
 
 const blocks = ref<LocatedVolume[]>([])
 
@@ -39,20 +40,10 @@ const blockGroups = computed(() => grouped(blocks.value))
 const loading = ref(false)
 const loadError = ref('')
 
-const targets = computed(() =>
-  state.accounts
-    .filter(a => state.accountFilter.has(a.id) && a.status !== 'disabled')
-    // 顶栏区域筛选器同样要参与——和网络页一样，它以前在这里也是个摆设。
-    .flatMap(a => a.regions
-      .filter(r => state.regionFilter.size === 0 || state.regionFilter.has(r))
-      .map(region => ({ accountId: a.id, region })))
-)
-
-/** 拉取代次，理由同网络页：筛选器连点时旧的一轮不能覆盖新的。 */
-let blocksSeq = 0
+const { targets, begin, runBatched } = useRegionalLoader()
 
 async function loadBlocks() {
-  const seq = ++blocksSeq
+  const { signal, isCurrent } = begin()
   if (targets.value.length === 0) {
     loading.value = false
     blocks.value = []
@@ -64,22 +55,18 @@ async function loadBlocks() {
   const next: LocatedVolume[] = []
   const failures: string[] = []
 
-  // 每批 4 个，避免在同一租户上堆太多并发触发限流。
-  for (let i = 0; i < targets.value.length; i += 4) {
-    await Promise.all(targets.value.slice(i, i + 4).map(async ({ accountId, region }) => {
-      try {
-        const { volumes } = await storage.volumes(accountId, region)
-        // ?? [] 是必需的，不是防御性冗余：后端的空列表曾经序列化成 null，
-        // 直接 .forEach 会抛 "Cannot read properties of null"，
-        // 而且这个异常会被下面的 catch 抓住、伪装成"这个区域查询失败"。
-        ;(volumes ?? []).forEach(item => next.push({ accountId, region, item }))
-      } catch (err) {
-        failures.push(`${accountById(accountId).alias} · ${region}：${errorText(err)}`)
-      }
-    }))
-  }
+  // 每批 4 个，避免在同一租户上堆太多并发触发限流；切换筛选时由 AbortController 取消旧轮次。
+  await runBatched(targets.value, signal, async ({ accountId, region }, sig) => {
+    try {
+      const { volumes } = await storage.volumes(accountId, region, { signal: sig })
+      ;(volumes ?? []).forEach(item => next.push({ accountId, region, item }))
+    } catch (err) {
+      if (isAbortError(err) || sig.aborted) return
+      failures.push(`${accountById(accountId).alias} · ${region}: ${errorText(err)}`)
+    }
+  }, 4)
 
-  if (seq !== blocksSeq) return
+  if (!isCurrent()) return
   blocks.value = next
   loadError.value = failures.join('\n')
   loading.value = false
@@ -126,7 +113,7 @@ watch(() => [active.value, [...state.accountFilter].join(','), [...state.regionF
     <SectionCard v-if="active === 'boot'" :title="t.storagePage.bootTitle"
                  :note="t.storagePage.bootNote">
       <EmptyState v-if="boots.length === 0" :title="t.storagePage.noInstances"
-                  :body="t.storagePage.noInstancesBody" />
+                  :sub="t.storagePage.noInstancesBody" />
       <template v-else>
         <div class="table-scroll"><div class="table-scroll__inner" style="min-width: 840px">
         <div class="head cols-boot">
@@ -156,7 +143,7 @@ watch(() => [active.value, [...state.accountFilter].join(','), [...state.regionF
       <!-- 已有数据时刷新只调暗，不再整块换回骨架 -->
       <SkeletonRows v-if="loading && blocks.length === 0" :rows="3" />
       <EmptyState v-else-if="blocks.length === 0" :title="t.storagePage.noBlocks"
-                  :body="t.storagePage.noBlocksBody" />
+                  :sub="t.storagePage.noBlocksBody" />
       <template v-else>
         <div class="table-scroll"><div class="table-scroll__inner" style="min-width: 760px">
         <div class="head cols-blk">

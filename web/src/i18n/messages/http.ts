@@ -4,9 +4,5 @@ const zh = {
   network: '无法连接到服务，请检查网络或后端是否在运行'
 }
 
-const en: typeof zh = {
-  failed: (status: number) => `Request failed (HTTP ${status})`,
-  network: 'Can\'t reach the server. Check your network or whether the backend is running.'
-}
-
-export default { zh, en }
+export type TopicMessages = typeof zh
+export { zh }

@@ -26,7 +26,7 @@ import CheckList from '@/components/CheckList.vue'
 import SelectMenu from '@/components/SelectMenu.vue'
 import AccountChip from '@/components/AccountChip.vue'
 
-const { state, accountById, ask, toast, toastError } = useStore()
+const { state, accountById, matchesGlobalFilters, ask, toast, toastError } = useStore()
 
 /* ---------- 监控项 ---------- */
 
@@ -81,6 +81,12 @@ const form = ref({
   memoryGb: 12
 })
 
+watch(usableAccounts, (accs) => {
+  if (!form.value.accountId || !accs.some(a => a.id === form.value.accountId)) {
+    form.value.accountId = accs[0]?.id ?? ''
+  }
+}, { immediate: true })
+
 const accountGroups = computed(() => [{
   label: t.capNotify.cap.account,
   options: usableAccounts.value.map(a => ({
@@ -92,8 +98,8 @@ const accountGroups = computed(() => [{
 const shapeGroups = computed(() => [{
   label: t.capNotify.cap.shape,
   options: [
-    { value: 'VM.Standard.A1.Flex', label: 'A1.Flex（ARM）' },
-    { value: 'VM.Standard.E2.1.Micro', label: 'E2.1.Micro（AMD）' }
+    { value: 'VM.Standard.A1.Flex', label: 'A1.Flex (ARM)' },
+    { value: 'VM.Standard.E2.1.Micro', label: 'E2.1.Micro (AMD)' }
   ]
 }])
 
@@ -211,11 +217,11 @@ function remove(w: CapacityWatchDTO) {
 
 const STATUS_TONE: Record<string, string> = {
   AVAILABLE: 'var(--success)',
-  OUT_OF_HOST_CAPACITY: 'var(--text-3)',
+  OUT_OF_HOST_CAPACITY: 'var(--text-tertiary)',
   HARDWARE_NOT_SUPPORTED: 'var(--warning)'
 }
 
-const toneOf = (status: string) => STATUS_TONE[status] ?? 'var(--text-3)'
+const toneOf = (status: string) => STATUS_TONE[status] ?? 'var(--text-tertiary)'
 
 function checkedText(w: CapacityWatchDTO): string {
   if (!w.lastCheckedAt || w.lastCheckedAt.startsWith('1970')) return t.capNotify.cap.neverChecked
@@ -223,8 +229,11 @@ function checkedText(w: CapacityWatchDTO): string {
   return t.capNotify.cap.checked(relativeTime(w.lastCheckedAt))
 }
 
+const visibleWatches = computed(() =>
+  watches.value.filter(w => matchesGlobalFilters(w.accountId, w.region))
+)
 const availableCount = computed(() =>
-  watches.value.filter(w => w.lastStatus === 'AVAILABLE').length)
+  visibleWatches.value.filter(w => w.lastStatus === 'AVAILABLE').length)
 </script>
 
 <template>
@@ -233,7 +242,7 @@ const availableCount = computed(() =>
       <div>
         <h1 class="page-title">{{ t.capNotify.cap.title }}</h1>
         <p class="page-sub">
-          {{ t.capNotify.cap.subtitle(watches.length, availableCount) }}
+          {{ t.capNotify.cap.subtitle(visibleWatches.length, availableCount) }}
         </p>
       </div>
       <div class="head-actions">
@@ -308,10 +317,10 @@ const availableCount = computed(() =>
                  :note="t.capNotify.cap.watchNote(Math.round(probeInterval / 60))">
       <SkeletonRows v-if="loading && watches.length === 0" :rows="3" />
 
-      <EmptyState v-else-if="watches.length === 0" :title="t.capNotify.cap.emptyTitle"
-                  :body="t.capNotify.cap.emptyBody" />
+      <EmptyState v-else-if="visibleWatches.length === 0" :title="t.capNotify.cap.emptyTitle"
+                  :sub="t.capNotify.cap.emptyBody" />
 
-      <div v-for="(w, n) in watches" v-else :key="w.id" class="watch reveal" :style="{ '--i': Math.min(n, 8) }"
+      <div v-for="(w, n) in visibleWatches" v-else :key="w.id" class="watch reveal" :style="{ '--i': Math.min(n, 8) }"
            :class="{ 'is-off': !w.enabled }">
         <span class="watch__bar" :style="{ background: acctColor(accountById(w.accountId).colorIndex) }" />
 
@@ -383,7 +392,7 @@ const availableCount = computed(() =>
 
 .watch__bar { position: absolute; left: 0; top: 0; bottom: 0; width: 3px; }
 .watch__dot { width: 7px; height: 7px; border-radius: var(--radius-full); flex: 0 0 auto; }
-.watch__status { font-size: var(--t-2xs); font-weight: 600; width: 104px; flex: 0 0 auto; }
+.watch__status { font-size: 11px; font-weight: 600; width: 104px; flex: 0 0 auto; }
 .watch__shape { font-weight: 600; }
 .watch__spacer { flex: 1 1 auto; min-width: 8px; }
 .watch__err {

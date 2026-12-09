@@ -6,12 +6,15 @@
  * 而不是等到运行时在界面上露出一个 key。带参数的文案写成函数，复数等语法差异
  * 也在函数里处理，不需要再学一套插值语法。
  *
+ * 构建层面：各功能区模块导出具名 `{ zh, en }`，首包只同步载入默认 `zh`，
+ * `en` 在首次命中英文环境或切换语言时通过动态 `import()` 按需加载并触发响应式重绘。
+ *
  * 用法：模板与脚本里都直接读 `t.area.key`。`t` 是个代理，读取时才按当前语言取值，
  * 所以在渲染函数、computed 里读到的文案会随语言切换自动更新。
  * **不要**在模块顶层把 `t.xxx` 存进常量——那样只会拿到加载那一刻的语言。
  */
-import { ref } from 'vue'
-import { messages, type Messages } from './messages'
+import { ref, shallowReactive } from 'vue'
+import { zh, loadEnMessages, type Messages } from './messages'
 
 export type Locale = 'zh-CN' | 'en'
 
@@ -37,6 +40,30 @@ function detect(): Locale {
   return langs.some(l => l?.toLowerCase().startsWith('zh')) ? 'zh-CN' : 'en'
 }
 
+const catalogs = shallowReactive<Record<Locale, Messages>>({
+  'zh-CN': zh,
+  // 英文分包异步到达前暂以同构 zh 占位，加载完成后替换并自动触发所有依赖 t 的视图重绘
+  en: zh
+})
+
+let enPromise: Promise<Messages> | null = null
+
+export function ensureLocale(l: Locale): Promise<void> {
+  if (l !== 'en' || catalogs.en !== zh) return Promise.resolve()
+  if (!enPromise) {
+    enPromise = loadEnMessages()
+      .then(dict => {
+        catalogs.en = dict
+        return dict
+      })
+      .catch(err => {
+        enPromise = null
+        throw err
+      })
+  }
+  return enPromise.then(() => undefined)
+}
+
 export const locale = ref<Locale>(detect())
 
 function applyDocument(l: Locale): void {
@@ -44,16 +71,20 @@ function applyDocument(l: Locale): void {
   document.documentElement.lang = l
 }
 applyDocument(locale.value)
+if (locale.value === 'en') {
+  void ensureLocale('en')
+}
 
 export function setLocale(l: Locale): void {
   locale.value = l
   applyDocument(l)
+  if (l === 'en') void ensureLocale('en')
   try { localStorage.setItem(STORAGE_KEY, l) } catch { /* 只是记不住，不影响使用 */ }
 }
 
 /** 当前语言的字典。见文件头的用法说明。 */
 export const t: Messages = new Proxy({} as Messages, {
-  get: (_target, key) => (messages[locale.value] as Record<string | symbol, unknown>)[key]
+  get: (_target, key) => (catalogs[locale.value] as Record<string | symbol, unknown>)[key]
 })
 
 /** Intl 系列 API 用的语言标签。 */

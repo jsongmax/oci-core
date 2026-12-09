@@ -34,7 +34,7 @@ import type { MetricSeries } from '@/components/MetricChart.vue'
 /** ECharts 体积不小，只在展开明细时才加载。 */
 const MetricChart = defineAsyncComponent(() => import('@/components/MetricChart.vue'))
 
-const { accountById } = useStore()
+const { accountById, matchesGlobalFilters } = useStore()
 
 /* ---------- 概况 ---------- */
 
@@ -80,7 +80,9 @@ const STATUS_RANK: Record<BillingStatusDTO, number> = {
 }
 
 const rows = computed(() =>
-  [...summaries.value].sort((a, b) => {
+  summaries.value
+    .filter(s => matchesGlobalFilters(s.accountId))
+    .sort((a, b) => {
     const ra = STATUS_RANK[a.status] ?? 9
     const rb = STATUS_RANK[b.status] ?? 9
     if (ra !== rb) return ra - rb
@@ -257,9 +259,9 @@ function barHeight(amount: number): number {
 /** 只在首尾和月初打标签，否则 90 根柱子的日期会糊成一片。 */
 function axisLabel(index: number): string {
   const list = series.value
-  if (!list.length) return ''
-  if (index === 0 || index === list.length - 1) return list[index].date.slice(5)
-  if (list[index].date.endsWith('-01')) return list[index].date.slice(5)
+  const item = list[index]
+  if (!item) return ''
+  if (index === 0 || index === list.length - 1 || item.date.endsWith('-01')) return item.date.slice(5)
   return ''
 }
 

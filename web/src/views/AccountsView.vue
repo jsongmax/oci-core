@@ -12,7 +12,11 @@ import SkeletonRows from '@/components/SkeletonRows.vue'
 import LoadingBar from '@/components/LoadingBar.vue'
 import { isMobile } from '@/lib/columns'
 
-const { state, openDrawer } = useStore()
+const { state, matchesGlobalFilters, openDrawer } = useStore()
+
+const visibleAccounts = computed(() =>
+  state.accounts.filter(a => matchesGlobalFilters(a.id, a.regions))
+)
 
 // 账号类型的显示名见 i18n accountsPage.tier。读不到订阅信息时显示「类型未知」，不猜：
 // 写"升级号"会让用户以为资源是稳的，写"试用号"又会平白吓人一跳。
@@ -45,9 +49,9 @@ const lampTone: Record<Account['status'], string> = {
 const checkIcon: Record<Account['status'], string> = { ok: '✔', checking: '◍', error: '✕', disabled: '○' }
 
 const summary = computed(() => {
-  const err = state.accounts.filter(a => a.status === 'error').length
-  const off = state.accounts.filter(a => a.status === 'disabled').length
-  return t.accountsPage.summary(state.accounts.length, err, off)
+  const err = visibleAccounts.value.filter(a => a.status === 'error').length
+  const off = visibleAccounts.value.filter(a => a.status === 'disabled').length
+  return t.accountsPage.summary(visibleAccounts.value.length, err, off)
 })
 
 /**
@@ -124,7 +128,7 @@ const effectiveView = computed<AccountView>(() => (isMobile.value ? 'card' : vie
                 @action="openDrawer({ kind: 'add-account' })" />
 
     <div v-else-if="effectiveView === 'card'" class="grid reveal">
-      <article v-for="a in state.accounts" :key="a.id" class="card acct"
+      <article v-for="a in visibleAccounts" :key="a.id" class="card acct"
                :class="{ 'is-error': a.status === 'error', 'is-disabled': a.status === 'disabled' }"
                :style="{ '--c': acctColor(a.colorIndex) }"
                tabindex="0" @click="openDrawer({ kind: 'account', id: a.id, tab: 'overview' })"
@@ -135,7 +139,7 @@ const effectiveView = computed<AccountView>(() => (isMobile.value ? 'card' : vie
 
           <header class="acct__head">
             <span class="acct__lamp" :style="{ '--l': lampTone[a.status] }"
-                  :class="{ 'is-solid': a.status !== 'disabled', 'is-pulsing': a.status === 'checking' || a.status === 'error' }" />
+                  :class="{ 'is-solid': a.status !== 'disabled', 'is-pulsing': a.status === 'checking' }" />
             <h2 class="acct__alias">{{ a.alias }}</h2>
             <span class="acct__code mono">{{ a.code }}</span>
             <button class="acct__menu" :aria-label="t.accountsPage.accountMenu"
@@ -206,7 +210,7 @@ const effectiveView = computed<AccountView>(() => (isMobile.value ? 'card' : vie
         <span class="col-count">{{ t.accountsPage.colInstances }}</span><span class="col-quota">{{ t.accountsPage.colQuota }}</span>
         <span>{{ t.accountsPage.colChecked }}</span><span></span>
       </div>
-      <div v-for="a in state.accounts" :key="a.id" class="table-row acols"
+      <div v-for="a in visibleAccounts" :key="a.id" class="table-row acols"
            :class="{ 'is-error': a.status === 'error', 'is-disabled': a.status === 'disabled' }"
            :style="{ '--c': acctColor(a.colorIndex) }"
            tabindex="0" @click="openDrawer({ kind: 'account', id: a.id, tab: 'overview' })"
@@ -216,7 +220,7 @@ const effectiveView = computed<AccountView>(() => (isMobile.value ? 'card' : vie
         <span class="cell lcell">
           <span class="lcell__top">
             <span class="acct__lamp" :style="{ '--l': lampTone[a.status] }"
-                  :class="{ 'is-solid': a.status !== 'disabled', 'is-pulsing': a.status === 'checking' || a.status === 'error' }" />
+                  :class="{ 'is-solid': a.status !== 'disabled', 'is-pulsing': a.status === 'checking' }" />
             <span class="lcell__alias">{{ a.alias }}</span>
             <span class="acct__code mono">{{ a.code }}</span>
           </span>

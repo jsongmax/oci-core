@@ -142,6 +142,7 @@ async function parseConfig() {
   try {
     const { profiles } = await accountsApi.parseConfig(form.paste)
     const p = profiles[0]
+    if (!p) return
 
     form.tenancy = p.tenancyOcid
     form.user = p.userOcid

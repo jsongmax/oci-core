@@ -124,7 +124,7 @@ const hiddenQuotaAccounts = computed(() =>
 const kpis = computed(() => [
   { key: 'accounts', label: t.overviewHunt.ov.kpiAccounts, value: String(live.value[0]), sub: accountSummary.value, tone: 'var(--text-primary)' },
   { key: 'instances', label: t.overviewHunt.ov.kpiInstances, value: String(live.value[1]), sub: t.overviewHunt.ov.kpiRegions(shownRegions.value.length), tone: 'var(--text-primary)' },
-  { key: 'running', label: t.overviewHunt.ov.kpiRunning, value: String(live.value[2]), sub: t.overviewHunt.ov.kpiStopped(totals.value[1] - totals.value[2]), tone: 'var(--success)' },
+  { key: 'running', label: t.overviewHunt.ov.kpiRunning, value: String(live.value[2]), sub: t.overviewHunt.ov.kpiStopped((totals.value[1] ?? 0) - (totals.value[2] ?? 0)), tone: 'var(--success)' },
   // 这张卡原来叫"同步状态"，值却是 SSE 连接的通断——两件事混在一格里，
   // 谁都看不懂它在说什么。现在标题说的就是那个值本身，上次同步降到副行。
   { key: 'live', label: t.overviewHunt.ov.kpiLive, value: state.live ? t.overviewHunt.ov.connected : t.overviewHunt.ov.disconnected, sub: syncSummary.value,
@@ -151,18 +151,14 @@ const alerts = computed<Alert[]>(() => {
     text: t.overviewHunt.ov.alertFail(i.name, i.lastError ?? ''), detail: i.region,
     go: () => openDrawer({ kind: 'instance', id: i.id, tab: 'history' })
   }))
-  shownAccounts.value.filter(a => a.quota.memUsed / a.quota.memLimit >= 0.9).forEach(a => out.push({
-    code: 'QUOTA', severity: 'warning', accountId: a.id,
-    text: t.overviewHunt.ov.alertQuota(a.alias, a.quota.memUsed, a.quota.memLimit, pct(a.quota.memUsed, a.quota.memLimit)),
-    detail: `${a.code} · ARM`,
-    go: () => openDrawer({ kind: 'account', id: a.id, tab: 'quota' })
-  }))
-  shownInstances.value.filter(i => i.bootGb / i.bootLimitGb >= 0.9).forEach(i => out.push({
-    code: 'DISK', severity: 'warning', accountId: i.accountId,
-    text: t.overviewHunt.ov.alertDisk(i.name, i.bootGb, i.bootLimitGb),
-    detail: `VPU ${i.vpu}`,
-    go: () => router.push('/storage')
-  }))
+  shownAccounts.value
+    .filter(a => a.quota.memLimit > 0 && !a.quota.unlimited.mem && a.quota.memUsed / a.quota.memLimit >= 0.9)
+    .forEach(a => out.push({
+      code: 'QUOTA', severity: 'warning', accountId: a.id,
+      text: t.overviewHunt.ov.alertQuota(a.alias, a.quota.memUsed, a.quota.memLimit, pct(a.quota.memUsed, a.quota.memLimit)),
+      detail: `${a.code} · ARM`,
+      go: () => openDrawer({ kind: 'account', id: a.id, tab: 'quota' })
+    }))
   return out
 })
 

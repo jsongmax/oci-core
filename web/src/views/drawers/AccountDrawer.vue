@@ -27,7 +27,7 @@ import PermissionReport from '@/components/PermissionReport.vue'
 const props = defineProps<{ id: string; tab?: string }>()
 const router = useRouter()
 const {
-  state, closeDrawer, ask, toast, toastError, allRegions,
+  state, closeDrawer, ask, toast, toastError,
   loadAccounts, syncNow
 } = useStore()
 
@@ -268,7 +268,7 @@ const openedText = computed(() => {
   if (!a) return '—'
   const age = accountAgeText(a)
   if (!a.openedAt) return t.acctDrawer.openedUnknown
-  return `${a.openedAt.slice(0, 10)}（${age}）`
+  return `${a.openedAt.slice(0, 10)} (${age})`
 })
 
 const tierTone = computed(() => {
@@ -284,10 +284,6 @@ const tierTone = computed(() => {
 const statusTone = {
   ok: 'var(--success)', checking: 'var(--info)', error: 'var(--danger)', disabled: 'var(--neutral)'
 }
-
-const unsubscribed = computed(() =>
-  allRegions.value.filter(r => !account.value?.regions.includes(r))
-)
 
 /** 已订阅但没查配额的区域。 */
 const otherRegions = computed(() => {
@@ -389,7 +385,7 @@ function askDelete() {
           <KeyValueList :items="[
             { k: t.acctDrawer.kAlias, v: account.alias },
             { k: t.acctDrawer.kCode, v: account.code, mono: true, tone: color },
-            { k: t.acctDrawer.kTenancy, v: `ocid1.tenancy.oc1..aaaaaaaa${account.tenancyTail}`, mono: true, copyable: true, secret: 'ocid' },
+            { k: t.acctDrawer.kTenancy, v: account.tenancyOcid || '—', mono: true, copyable: !!account.tenancyOcid, secret: account.tenancyOcid ? 'ocid' : undefined },
             { k: t.acctDrawer.kEmail, v: account.email, mono: true, copyable: true, secret: 'email' },
             { k: t.acctDrawer.kTier, v: tierText, tone: tierTone },
             { k: t.acctDrawer.kFingerprint, v: account.fingerprint, mono: true, copyable: true, secret: 'fingerprint' },
@@ -407,11 +403,10 @@ function askDelete() {
         </SectionCard>
         <SectionCard v-if="account.status === 'error'" :title="t.acctDrawer.diagnosis" :note="t.acctDrawer.diagnosisNote">
           <CheckList :items="[
-            { tone: 'fail', text: t.acctDrawer.diag401 },
-            { tone: 'info', text: t.acctDrawer.diagCause }
+            { tone: 'fail', text: account.statusMessage || t.acctDrawer.checkFailed },
+            ...(checkAdvice ? [{ tone: 'info' as const, text: checkAdvice }] : [])
           ]" />
-          <CodeBlock copyable
-            :code="'{\n  \'code\': \'NotAuthenticated\',\n  \'message\': \'The required information to complete authentication was not provided.\'\n}'" />
+          <CodeBlock v-if="account.statusMessage" copyable :code="account.statusMessage" />
         </SectionCard>
         <SectionCard v-else :title="t.acctDrawer.connectivity">
           <CheckList :items="[{ tone: 'ok', text: `${t.acctDrawer.status[account.status]} · ${accountStatusText(account)}` }]" />
@@ -427,17 +422,6 @@ function askDelete() {
               {{ t.acctDrawer.regionInstances(instances.filter(i => i.region === r).length) }}
             </span>
           </div>
-        </SectionCard>
-        <SectionCard :title="t.acctDrawer.available" :note="t.acctDrawer.availableNote">
-          <div v-for="r in unsubscribed" :key="r" class="rule">
-            <span class="rule__bar" style="background: var(--border-default)" />
-            <span class="mono t-xs">{{ r }}</span>
-            <button class="btn btn--sm rule__desc"
-                    @click="account.regions.push(r); toast({ tone: 'success', title: t.acctDrawer.subscribedToast(account.alias, r), body: t.acctDrawer.subscribeEta })">
-              {{ t.acctDrawer.subscribe }}
-            </button>
-          </div>
-          <CheckList v-if="!unsubscribed.length" :items="[{ tone: 'ok', text: t.acctDrawer.allSubscribed }]" />
         </SectionCard>
       </template>
 

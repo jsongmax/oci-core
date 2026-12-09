@@ -339,7 +339,7 @@ const stateText = (s: string) => (t.enums.lifecycle as Record<string, string>)[s
     </header>
     <LoadingBar :active="loading && !!data" />
 
-    <EmptyState v-if="usableAccounts.length === 0" :title="t.resources.noAccounts" :body="t.resources.noAccountsBody" />
+    <EmptyState v-if="usableAccounts.length === 0" :title="t.resources.noAccounts" :sub="t.resources.noAccountsBody" />
 
     <template v-else>
       <p v-if="loadError" class="warn">{{ loadError }}</p>
@@ -386,7 +386,7 @@ const stateText = (s: string) => (t.enums.lifecycle as Record<string, string>)[s
         <p v-if="data.errors?.length" class="warn reveal">
           {{ t.resources.partial }}
           <template v-for="e in data.errors" :key="e.region + e.part">
-            <br>{{ e.region }} · {{ e.part }}：{{ e.error }}
+            <br>{{ e.region }} · {{ e.part }}: {{ e.error }}
           </template>
         </p>
 
@@ -443,7 +443,7 @@ const stateText = (s: string) => (t.enums.lifecycle as Record<string, string>)[s
 
         <PageTabs class="mt reveal" style="--i: 3" :tabs="TABS" :labels="t.resources.tabs" v-model:active="active" />
 
-        <SectionCard class="reveal" style="--i: 3" :title="t.resources.tabs[active]" :note="tabNote">
+        <SectionCard class="reveal" style="--i: 3" :title="t.resources.tabs[active] ?? active" :note="tabNote">
           <Transition name="swap" mode="out-in">
             <div :key="active">
               <template v-if="active === 'compute'">
@@ -507,7 +507,7 @@ const stateText = (s: string) => (t.enums.lifecycle as Record<string, string>)[s
               </template>
 
               <template v-else-if="active === 'network'">
-                <EmptyState v-if="data.vcns.length === 0" :title="t.resources.noVcns" :body="t.resources.noVcnsBody" />
+                <EmptyState v-if="data.vcns.length === 0" :title="t.resources.noVcns" :sub="t.resources.noVcnsBody" />
                 <div v-else class="table-scroll"><div class="table-scroll__inner" style="min-width: 740px">
                   <div class="head cols-vcn"><span>VCN</span><span>{{ t.resources.colRegion }}</span><span>IPv4</span><span>IPv6</span><span>{{ t.resources.colSubnets }}</span><span>{{ t.resources.colIgw }}</span></div>
                   <div v-for="v in data.vcns" :key="v.id" class="row cols-vcn">
@@ -532,7 +532,10 @@ const stateText = (s: string) => (t.enums.lifecycle as Record<string, string>)[s
                     </button>
                     <span class="mono t-xs dim">{{ c.region }}</span>
                     <span class="mono t-xs">{{ c.lifecycleState }}</span>
-                    <span class="mono t-xs dim">{{ c.fingerprint || '—' }}</span>
+                    <span class="mono t-xs dim">
+                      <MaskedText v-if="c.fingerprint" :value="c.fingerprint" kind="fingerprint" />
+                      <template v-else>—</template>
+                    </span>
                     <span class="row__act">
                       <button class="btn btn--xs" :disabled="acting.has(c.id)" @click="deleteConsole(c)">
                         <span v-if="acting.has(c.id)" class="btn-spin" aria-hidden="true" />{{ t.common.delete }}

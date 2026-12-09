@@ -23,6 +23,7 @@ const mode = ref<Mode>('login')
 const username = ref('admin')
 const password = ref('')
 const passwordConfirm = ref('')
+const setupToken = ref('')
 const totpCode = ref('')
 const totpInput = ref<HTMLInputElement | null>(null)
 const totpFocused = ref(false)
@@ -64,13 +65,15 @@ function resetCode() {
 
 async function doSetup() {
   error.value = ''
+  if (state.setupTokenRequired && !setupToken.value.trim()) { fail(t.loginPage.setupTokenRequired); return }
   if (!username.value.trim()) { fail(t.loginPage.usernameRequired); return }
   if (password.value.length < 10) { fail(t.loginPage.passwordTooShort); return }
   if (password.value !== passwordConfirm.value) { fail(t.loginPage.passwordMismatch); return }
 
   busy.value = true
   try {
-    await auth.setup(username.value.trim(), password.value)
+    await auth.setup(username.value.trim(), password.value, setupToken.value.trim() || undefined)
+    setupToken.value = ''
     // 创建完账户直接登录，再引导绑定验证器——
     // 后端的 nextStep 明确要求走这一步。
     await auth.login(username.value.trim(), password.value)
@@ -195,6 +198,12 @@ function onTotpPaste(e: ClipboardEvent) {
       <form v-if="mode === 'setup'" class="login__form" @submit.prevent="doSetup">
         <p class="login__step-title">{{ t.loginPage.setupTitle }}</p>
         <p class="login__step-sub">{{ t.loginPage.setupSub }}</p>
+        <div v-if="state.setupTokenRequired" class="field">
+          <label for="setup-token">{{ t.loginPage.setupToken }}</label>
+          <input id="setup-token" v-model="setupToken" type="password" class="input mono"
+                 :placeholder="t.loginPage.setupTokenPlaceholder" autocomplete="off" spellcheck="false" required />
+          <span class="login__hint">{{ t.loginPage.setupTokenHint }}</span>
+        </div>
         <div class="field">
           <label for="u">{{ t.loginPage.username }}</label>
           <input id="u" v-model="username" class="input mono" autocomplete="username" />
@@ -338,6 +347,7 @@ function onTotpPaste(e: ClipboardEvent) {
 .login__skip { margin-top: 2px; height: 34px; font-size: 12px; }
 .login__step-title { margin: 0; font-size: 14px; font-weight: 500; }
 .login__step-sub { margin: -8px 0 0; font-size: 12px; color: var(--text-secondary); line-height: 18px; }
+.login__hint { display: block; margin-top: 4px; font-size: 11px; color: var(--text-tertiary); line-height: 16px; }
 .login__secret {
   display: flex; align-items: center; gap: 8px;
   padding: 10px 12px; border-radius: var(--radius-md);

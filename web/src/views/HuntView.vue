@@ -11,7 +11,7 @@ import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { useStore } from '@/store'
 import { acctColor } from '@/lib/format'
 import { shortAd } from '@/lib/adapt'
-import { now } from '@/lib/clock'
+import { useSecondTicker } from '@/lib/clock'
 import { hunt as huntApi, errorText, type HuntTaskDTO, type HuntLimitsDTO } from '@/api'
 import SectionCard from '@/components/SectionCard.vue'
 import EmptyState from '@/components/EmptyState.vue'
@@ -20,7 +20,8 @@ import LoadingBar from '@/components/LoadingBar.vue'
 import CheckList from '@/components/CheckList.vue'
 import AccountChip from '@/components/AccountChip.vue'
 
-const { accountById, openDrawer, ask, toast, toastError } = useStore()
+const { accountById, matchesGlobalFilters, openDrawer, ask, toast, toastError } = useStore()
+const secNow = useSecondTicker()
 
 const tasks = ref<HuntTaskDTO[]>([])
 const limits = ref<HuntLimitsDTO | null>(null)
@@ -67,7 +68,7 @@ onUnmounted(() => window.clearInterval(timer))
 
 const STATE_TONE: Record<string, string> = {
   running: 'var(--accent)', paused: 'var(--warning)',
-  succeeded: 'var(--success)', failed: 'var(--danger)', pending: 'var(--text-3)'
+  succeeded: 'var(--success)', failed: 'var(--danger)', pending: 'var(--text-tertiary)'
 }
 
 /** 错误分类映射成人话。原始分类名同时保留在 title 里，方便搜索。 */
@@ -76,7 +77,7 @@ const classLabel = (c: string) => t.overviewHunt.hunt.cls[c] ?? c
 /** 距下次尝试还有多久。读全局时钟，所以会自己走。 */
 function countdown(task: HuntTaskDTO): string {
   if (task.state !== 'running') return '—'
-  const ms = new Date(task.nextAt).getTime() - now.value
+  const ms = new Date(task.nextAt).getTime() - secNow.value
   if (Number.isNaN(ms)) return '—'
   if (ms <= 0) return t.overviewHunt.hunt.soon
   const s = Math.round(ms / 1000)
@@ -86,7 +87,7 @@ function countdown(task: HuntTaskDTO): string {
 }
 
 function expiryText(task: HuntTaskDTO): string {
-  const ms = new Date(task.expiresAt).getTime() - now.value
+  const ms = new Date(task.expiresAt).getTime() - secNow.value
   if (Number.isNaN(ms) || ms <= 0) return t.overviewHunt.hunt.expired
   const h = Math.round(ms / 3_600_000)
   return h < 24 ? t.overviewHunt.hunt.expiresHours(h) : t.overviewHunt.hunt.expiresDays(Math.round(h / 24))
@@ -95,7 +96,10 @@ function expiryText(task: HuntTaskDTO): string {
 const shapeText = (t: HuntTaskDTO) =>
   t.ocpus > 0 ? `${t.shape} · ${t.ocpus} OCPU / ${t.memoryGb} GB` : t.shape
 
-const running = computed(() => tasks.value.filter(t => t.state === 'running').length)
+const visibleTasks = computed(() =>
+  tasks.value.filter(tk => matchesGlobalFilters(tk.accountId, tk.region))
+)
+const running = computed(() => visibleTasks.value.filter(t => t.state === 'running').length)
 
 /* ---------- 操作 ---------- */
 
@@ -140,7 +144,7 @@ function openInstance(id: string) {
       <div>
         <h1 class="page-title">{{ t.overviewHunt.hunt.title }}</h1>
         <p class="page-sub">
-          {{ t.overviewHunt.hunt.subtitle(tasks.length, running) }}
+          {{ t.overviewHunt.hunt.subtitle(visibleTasks.length, running) }}
         </p>
       </div>
       <div class="head-actions">
@@ -169,12 +173,12 @@ function openInstance(id: string) {
     <SectionCard :title="t.overviewHunt.hunt.tasks" :note="t.overviewHunt.hunt.autoRefresh" class="stale-able" :class="{ 'is-stale': refreshing && tasks.length > 0 }">
       <SkeletonRows v-if="loading && tasks.length === 0" :rows="3" />
 
-      <EmptyState v-else-if="tasks.length === 0" :title="t.overviewHunt.hunt.emptyTitle"
-                  :body="t.overviewHunt.hunt.emptyBody"
+      <EmptyState v-else-if="visibleTasks.length === 0" :title="t.overviewHunt.hunt.emptyTitle"
+                  :sub="t.overviewHunt.hunt.emptyBody"
                   :action-label="t.overviewHunt.hunt.newTask"
                   @action="openDrawer({ kind: 'create-instance' })" />
 
-      <div v-for="(tk, n) in tasks" v-else :key="tk.id" class="task reveal" :style="{ '--i': Math.min(n, 8) }">
+      <div v-for="(tk, n) in visibleTasks" v-else :key="tk.id" class="task reveal" :style="{ '--i': Math.min(n, 8) }">
         <span class="task__bar" :style="{ background: acctColor(accountById(tk.accountId).colorIndex) }" />
 
         <div class="task__main">
@@ -204,7 +208,7 @@ function openInstance(id: string) {
 
           <!-- 上次为什么没成，是这张表最重要的一列 -->
           <div v-if="tk.lastError" class="task__err" :title="tk.lastClass">
-            <span class="t-2xs" :style="{ color: tk.state === 'failed' ? 'var(--danger)' : 'var(--text-3)' }">
+            <span class="t-2xs" :style="{ color: tk.state === 'failed' ? 'var(--danger)' : 'var(--text-tertiary)' }">
               {{ classLabel(tk.lastClass) }}
             </span>
             <span class="mono t-2xs dim-3 task__errmsg">{{ tk.lastError }}</span>
@@ -249,8 +253,8 @@ function openInstance(id: string) {
 .task__line1 { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .task__line2 { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
 
-.task__state { font-size: var(--t-2xs); font-weight: 600; white-space: nowrap; }
-.task__name { font-size: var(--t-sm); font-weight: 600; }
+.task__state { font-size: 11px; font-weight: 600; white-space: nowrap; }
+.task__name { font-size: 13px; font-weight: 600; }
 
 .task__err { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
 /* 错误原文可能很长，截断而不是撑破整行；完整内容在 title 上 */

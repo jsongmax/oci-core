@@ -1,7 +1,7 @@
 <script setup lang="ts">
 /** §4.8 设置：账户安全 / 操作策略 / 外观 / 审计日志 / 关于 */
 import { t, fmtDateTime, locale, setLocale, LOCALES, type Locale } from '@/i18n'
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { useStore } from '@/store'
 import MaskedText from '@/components/MaskedText.vue'
@@ -15,8 +15,9 @@ import KeyValueList from '@/components/KeyValueList.vue'
 import EmptyState from '@/components/EmptyState.vue'
 import SkeletonRows from '@/components/SkeletonRows.vue'
 import QrCode from '@/components/QrCode.vue'
-import CloudAuditPanel from '@/components/CloudAuditPanel.vue'
 import { actionLabel, auditTarget } from '@/lib/audit'
+
+const CloudAuditPanel = defineAsyncComponent(() => import('@/components/CloudAuditPanel.vue'))
 
 const router = useRouter()
 const { state, ask, toast, toastError, updateOptions, logout } = useStore()
@@ -183,40 +184,69 @@ const audit = ref<AuditEntryDTO[]>([])
 const auditLoading = ref(false)
 const auditMore = ref(false)
 const auditTotal = ref<number | null>(null)
+const auditAccountFilter = ref('')
+const auditActionFilter = ref('')
 
 const AUDIT_PAGE = 100
 
-/**
- * 请求代次。「加载更早」在途时切回这个页签会触发一次刷新，
- * 两者交错回来会把旧的下一页拼到新列表后面，出现重复或断层。
- */
+const auditAccountGroups = computed(() => [{
+  label: '',
+  options: [
+    { value: '', label: t.settingsPage.allAccounts },
+    ...state.accounts.map(a => ({
+      value: a.id,
+      label: `${a.code} · ${a.alias}`,
+      dot: acctColor(a.colorIndex)
+    }))
+  ]
+}])
+
+const auditActionGroups = computed(() => [{
+  label: '',
+  options: [
+    { value: '', label: t.settingsPage.allActions },
+    ...Object.entries(t.enums.audit).map(([key, label]) => ({
+      value: key,
+      label
+    }))
+  ]
+}])
+
+const hasAuditFilter = computed(() => !!auditAccountFilter.value || !!auditActionFilter.value)
+
+function clearAuditFilters() {
+  auditAccountFilter.value = ''
+  auditActionFilter.value = ''
+}
+
 let auditSeq = 0
 
-/**
- * 读取一页审计记录。append 为真时追加到已有列表后面。
- *
- * 翻页用游标（beforeId）而不是 OFFSET：审计表持续写入，OFFSET 会在翻页
- * 途中因为新记录插到最前面而漏掉条目——翻第二页时原本第 100 条已被挤到
- * 第 101 的位置，于是整条被跳过。id 是自增主键，天然单调，不受写入影响。
- */
 async function loadAudit(append = false) {
   const seq = ++auditSeq
   auditLoading.value = true
   try {
-    const beforeId = append && audit.value.length
-      ? audit.value[audit.value.length - 1].id
-      : undefined
-    const res = await insights.audit({ limit: AUDIT_PAGE, beforeId })
+    const lastEntry = append ? audit.value[audit.value.length - 1] : undefined
+    const beforeId = lastEntry?.id
+    const res = await insights.audit({
+      accountId: auditAccountFilter.value || undefined,
+      action: auditActionFilter.value || undefined,
+      limit: AUDIT_PAGE,
+      beforeId
+    })
     if (seq !== auditSeq) return
     audit.value = append ? [...audit.value, ...res.entries] : res.entries
     auditMore.value = res.hasMore
-    if (res.total !== undefined) auditTotal.value = res.total
+    auditTotal.value = res.total ?? null
   } catch (err) {
     if (seq === auditSeq) toastError(t.settingsPage.auditFailed, err)
   } finally {
     if (seq === auditSeq) auditLoading.value = false
   }
 }
+
+watch([auditAccountFilter, auditActionFilter], () => {
+  void loadAudit(false)
+})
 
 const codeOf = (id: string) => (id ? state.accounts.find(a => a.id === id)?.code ?? '—' : '—')
 const colorOf = (id: string) => {
@@ -246,7 +276,7 @@ function exportCsv() {
     toast({ tone: 'info', title: t.settingsPage.demoNoExport, body: t.settingsPage.demoNoExportBody })
     return
   }
-  window.location.href = '/api/audit/export'
+  window.location.href = `/api/audit/export?lang=${encodeURIComponent(locale.value)}`
 }
 
 /* ---------- 关于 ---------- */
@@ -483,8 +513,9 @@ watch(active, tab => { if (tab === 'audit') void loadAudit() })
       <SwitchRow :model-value="state.options.reauthForDanger" :title="t.settingsPage.reauth"
                  :sub="t.settingsPage.reauthSub"
                  @update:model-value="v => updateOptions({ requireTotpForDanger: v })" />
-      <SwitchRow v-model="state.options.confirmForceRestart" :title="t.settingsPage.confirmForce"
-                 :sub="t.settingsPage.confirmForceSub" />
+      <SwitchRow :model-value="state.options.confirmForceRestart" :title="t.settingsPage.confirmForce"
+                 :sub="t.settingsPage.confirmForceSub"
+                 @update:model-value="v => updateOptions({ confirmForceRestart: v })" />
     </SectionCard>
 
     <SectionCard v-if="active === 'policy'" :title="t.settingsPage.privacy"
@@ -609,9 +640,23 @@ watch(active, tab => { if (tab === 'audit') void loadAudit() })
           <button class="btn btn--sm" @click="exportCsv">{{ t.settingsPage.exportCsv }}</button>
         </template>
 
+        <div class="audit-filters">
+          <SelectMenu :model-value="auditAccountFilter" :groups="auditAccountGroups" :min-width="180"
+                      :aria-label="t.settingsPage.colAccount"
+                      @update:model-value="v => auditAccountFilter = String(v)" />
+          <SelectMenu :model-value="auditActionFilter" :groups="auditActionGroups" :min-width="180"
+                      :aria-label="t.settingsPage.colAction"
+                      @update:model-value="v => auditActionFilter = String(v)" />
+          <button v-if="hasAuditFilter" type="button" class="btn btn--sm btn--ghost" @click="clearAuditFilters">
+            {{ t.settingsPage.clearFilters }}
+          </button>
+        </div>
+
         <SkeletonRows v-if="auditLoading && audit.length === 0" :rows="6" />
         <EmptyState v-else-if="audit.length === 0" :title="t.settingsPage.noAudit"
-                    :sub="t.settingsPage.noAuditBody" />
+                    :sub="t.settingsPage.noAuditBody"
+                    :action-label="hasAuditFilter ? t.settingsPage.clearFilters : undefined"
+                    @action="clearAuditFilters" />
         <template v-else>
           <div class="table-scroll"><div class="table-scroll__inner" style="min-width: 780px">
           <div class="head cols-audit">
@@ -707,6 +752,14 @@ watch(active, tab => { if (tab === 'audit') void loadAudit() })
   gap: 8px;
   margin-bottom: 12px;
   flex-wrap: wrap;
+}
+.audit-filters {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--border-subtle);
 }
 
 @media (max-width: 767px) {

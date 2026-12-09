@@ -200,7 +200,7 @@ onMounted(load)
       <!-- 只在还没有数据时画骨架：每次保存后都会重拉，若一律显示骨架，列表会闪一下 -->
       <SkeletonRows v-if="loading && channels.length === 0" :rows="3" />
       <EmptyState v-else-if="channels.length === 0" :title="t.capNotify.ntf.emptyTitle"
-                  :body="t.capNotify.ntf.emptyBody" />
+                  :sub="t.capNotify.ntf.emptyBody" />
       <div v-else class="cards reveal">
         <article v-for="ch in channels" :key="ch.id" class="chcard" :class="{ 'is-on': ch.enabled }">
           <header class="chcard__head">

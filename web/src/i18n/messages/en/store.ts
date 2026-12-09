@@ -1,0 +1,35 @@
+import type { TopicMessages } from '../store'
+
+export const en: TopicMessages = {
+  ipChanged: (name: string) => `Public IP of ${name} changed`,
+  ipChangedBody: (oldIp: string, newIp: string) =>
+    `${oldIp} → ${newIp}\nBoth addresses are recorded in Settings → Audit log.`,
+  syncFailed: 'Sync failed',
+  syncDonePartial: (n: number) => `Sync finished, ${n} ${n === 1 ? 'region' : 'regions'} failed`,
+  syncDone: 'Sync finished',
+  movedToBackground: (title: string) => `Running in background: ${title}`,
+  movedToBackgroundBody: 'Carry on with other work — you\'ll be notified when it\'s done.',
+  viewDetails: 'View details',
+  jobCanceled: (title: string) => `Canceled: ${title}`,
+  jobFailed: (title: string) => `${title} failed`,
+  jobDone: (title: string) => `${title} done`,
+  cancelFailed: 'Couldn\'t cancel',
+  removeFailed: 'Couldn\'t remove',
+  clearFailed: 'Couldn\'t clear',
+  credentialFailed: (alias: string) => `Credential check failed for ${alias}`,
+  terminated: (name: string) => `${name} terminated`,
+  actionFailed: (name: string) => `Action on ${name} failed`,
+  terminateFailed: (name: string) => `Couldn't terminate ${name}`,
+  instanceFallback: 'Instance',
+  vnicAttached: (name: string) => `Secondary VNIC attached to ${name}`,
+  vnicDetached: (name: string) => `Secondary VNIC detached from ${name}`,
+  vnicFailed: (name: string) => `Couldn't attach secondary VNIC to ${name}`,
+  vnicFailedBody: 'Check the work request errors in the OCI Console.',
+  ready: (name: string) => `${name} is ready`,
+  publicIp: (ip: string) => `Public IP ${ip}`,
+  settled: (name: string, state: string) => `${name}: ${state}`,
+  bulkFailed: 'Bulk action failed',
+  launchFailed: 'Couldn\'t create instance',
+  settingsSaved: 'Settings saved',
+  settingsFailed: 'Couldn\'t save settings'
+}
