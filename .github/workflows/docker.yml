@@ -28,27 +28,71 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # 推送 :edge 与 :latest 镜像前必须通过完整的前后端静态检查、单元测试与构建验证，
+  # 防止未通过测试的提交直接发布到 GHCR。
+  test:
+    name: 前置测试与校验
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: 安装前端依赖
+        run: npm --prefix web ci
+
+      - name: 前端类型检查
+        run: npm --prefix web run typecheck
+
+      - name: 前端单元测试
+        run: npm --prefix web test --if-present
+
+      - name: 构建前端资源
+        run: npm --prefix web run build
+
+      - name: go vet
+        run: go vet ./...
+
+      - name: go test
+        run: go test ./... -count=1
+
   image:
     name: 构建并推送镜像
+    needs: [test]
     runs-on: ubuntu-latest
     permissions:
       contents: read
       # 推 GHCR 需要这一项，其余保持只读。
       packages: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       # QEMU 只为最后那层 alpine 服务：运行时阶段有一条 apk add，
       # 它必须在目标架构上执行。前端与 Go 的构建阶段都固定在 runner 的
       # 原生架构（Dockerfile 里的 --platform=$BUILDPLATFORM），不走模拟，
       # 所以整体耗时是"几分钟"而不是"二十分钟"。
-      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3.7.0
         with:
           platforms: arm64
 
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
 
-      - uses: docker/login-action@v3
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -56,7 +100,7 @@ jobs:
 
       - name: 计算镜像标签
         id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5.10.0
         with:
           # github.repository 是 jsongmax/oci-core，本身就是小写——
           # GHCR 只接受小写路径，仓库名一旦带大写字母这里要另行转换。
@@ -71,7 +115,7 @@ jobs:
             org.opencontainers.image.description=自托管的 Oracle Cloud 多账号管理面板
 
       - name: 构建并推送
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: .
           platforms: linux/amd64,linux/arm64

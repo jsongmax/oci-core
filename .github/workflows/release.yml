@@ -24,9 +24,13 @@ jobs:
   test:
     name: 测试
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version-file: go.mod
           cache: true
@@ -46,25 +50,33 @@ jobs:
   web:
     name: 构建前端
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "24"
           cache: npm
           cache-dependency-path: web/package-lock.json
 
       - name: 安装依赖
-        working-directory: web
-        run: npm ci
+        run: npm --prefix web ci
+
+      - name: 类型检查
+        run: npm --prefix web run typecheck
+
+      - name: 前端单元测试
+        run: npm --prefix web test --if-present
 
       # vite.config.ts 的 outDir 指向 ../internal/web/dist
       - name: 构建
-        working-directory: web
-        run: npm run build
+        run: npm --prefix web run build
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: web-dist
           path: internal/web/dist
@@ -82,6 +94,8 @@ jobs:
     name: ${{ matrix.goos }}/${{ matrix.goarch }}
     needs: [test, web]
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -94,9 +108,11 @@ jobs:
           - { goos: darwin, goarch: arm64 }
           - { goos: windows, goarch: amd64 }
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version-file: go.mod
           cache: true
@@ -112,7 +128,7 @@ jobs:
       - name: 清空 embed 目录
         run: rm -rf internal/web/dist && mkdir -p internal/web/dist
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: web-dist
           path: internal/web/dist
@@ -164,7 +180,7 @@ jobs:
             echo "asset=${name}.tar.gz" >> "$GITHUB_OUTPUT"
           fi
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ${{ steps.pack.outputs.asset }}
           path: ${{ steps.pack.outputs.asset }}
@@ -188,7 +204,7 @@ jobs:
     steps:
       # 只取发布产物。不加 pattern 会把 web-dist 那个中间产物也拉下来，
       # 混进 artifacts/ 里等着被 glob 扫到。
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: ocicore_*
           path: artifacts
@@ -210,7 +226,7 @@ jobs:
       # 注解会丢。读不到注解（比如轻量标签）就只是少一节，不挡发版。
       - name: 生成发布说明
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -uo pipefail
           api="repos/$GITHUB_REPOSITORY/git"
@@ -245,11 +261,30 @@ jobs:
           } > release-notes.md
           cat release-notes.md
 
-      - uses: softprops/action-gh-release@v2
-        with:
-          files: |
-            artifacts/*.tar.gz
-            artifacts/*.zip
-            artifacts/checksums.txt
-          generate_release_notes: true
-          body_path: release-notes.md
+      # 直接使用 runner 预装的官方 GitHub CLI 创建/更新 Release，消除高权限第三方 Action 供应链暴露面。
+      - name: 发布到 GitHub Releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" \
+              artifacts/*.tar.gz \
+              artifacts/*.zip \
+              artifacts/checksums.txt \
+              --clobber \
+              --repo "$GITHUB_REPOSITORY"
+            gh release edit "$GITHUB_REF_NAME" \
+              --notes-file release-notes.md \
+              --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$GITHUB_REF_NAME" \
+              artifacts/*.tar.gz \
+              artifacts/*.zip \
+              artifacts/checksums.txt \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "$GITHUB_REF_NAME" \
+              --notes-file release-notes.md \
+              --generate-notes
+          fi

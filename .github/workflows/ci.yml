@@ -25,10 +25,14 @@ jobs:
   backend:
     name: 后端测试
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           # 跟着 go.mod 走，不在这里写死版本号——两处版本号早晚会分叉。
           go-version-file: go.mod
@@ -66,27 +70,31 @@ jobs:
         run: go test ./... -count=1
 
   frontend:
-    name: 前端类型检查
+    name: 前端类型检查与测试
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "24"
           cache: npm
           cache-dependency-path: web/package-lock.json
 
       - name: 安装依赖
-        working-directory: web
-        run: npm ci
+        run: npm --prefix web ci
 
       - name: vue-tsc
-        working-directory: web
-        run: npm run typecheck
+        run: npm --prefix web run typecheck
+
+      - name: 前端单元测试
+        run: npm --prefix web test --if-present
 
       # 顺带确认前端构建不会挂。构建产物在这里用不上，但如果 Vite 编不过，
       # 等到发版时才发现就晚了——那时 release 已经跑了一半。
       - name: 试构建
-        working-directory: web
-        run: npm run build
+        run: npm --prefix web run build
