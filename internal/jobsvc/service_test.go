@@ -4,8 +4,10 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -189,5 +191,138 @@ func TestRecoverMarksInterrupted(t *testing.T) {
 	}
 	if err := st.DeleteJob(ctx, stale.ID); err != nil {
 		t.Fatalf("已中断的任务应可删除：%v", err)
+	}
+}
+
+// TestCancelRaceWithEmptyInstanceKeyNeverRunsCanceledJob 验证空 InstanceID 任务（如创建实例、同步、批量操作）
+// 在并发名额充足时并发调用 Cancel，绝不会出现「Cancel 返回成功但任务体依然被执行」的竞态。
+func TestCancelRaceWithEmptyInstanceKeyNeverRunsCanceledJob(t *testing.T) {
+	svc, st := newTestService(t)
+	ctx := context.Background()
+
+	// 1. 先占满全部并发槽位，随后提交无 InstanceID 的排队任务，在释放槽位的同时取消。
+	blockers := make(chan struct{})
+	allStarted := make(chan struct{})
+	var startedCount atomic.Int32
+	var blockerIDs []string
+	for i := 0; i < maxConcurrent; i++ {
+		j, err := svc.Submit(Spec{Kind: "blocker", Title: "占位"}, func(ctx context.Context, p *Progress) (Outcome, error) {
+			if int(startedCount.Add(1)) == maxConcurrent {
+				close(allStarted)
+			}
+			<-blockers
+			return Outcome{}, nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		blockerIDs = append(blockerIDs, j.ID)
+	}
+	<-allStarted
+
+	var victimRan atomic.Bool
+	victim, err := svc.Submit(Spec{Kind: "launch", Title: "待取消创建"}, func(ctx context.Context, p *Progress) (Outcome, error) {
+		victimRan.Store(true)
+		return Outcome{}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := svc.Cancel(ctx, victim.ID); err != nil {
+		t.Fatalf("取消排队中的无键任务失败: %v", err)
+	}
+	// 重复调用 Cancel 应当幂等成功，不会在落库窗口报 ErrNotCancelable。
+	if err := svc.Cancel(ctx, victim.ID); err != nil {
+		t.Fatalf("重复取消同一任务应幂等返回 nil，实际: %v", err)
+	}
+	close(blockers)
+
+	got := waitFinished(t, st, victim.ID)
+	if got.Status != store.JobCanceled {
+		t.Fatalf("被取消任务终态 = %s，期望 canceled", got.Status)
+	}
+	if victimRan.Load() {
+		t.Fatal("已成功取消的任务体被错误执行了")
+	}
+	for _, id := range blockerIDs {
+		waitFinished(t, st, id)
+	}
+
+	// 2. 高频并发压力校验：槽位空闲时紧接着 Submit 立即 Cancel，若终态为 canceled 则任务体绝不能跑过。
+	for i := 0; i < 60; i++ {
+		var ran atomic.Bool
+		gate := make(chan struct{})
+		j, err := svc.Submit(Spec{Kind: "race", Title: "竞态"}, func(ctx context.Context, p *Progress) (Outcome, error) {
+			ran.Store(true)
+			<-gate
+			return Outcome{}, nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		cancelErr := svc.Cancel(ctx, j.ID)
+		close(gate)
+
+		final := waitFinished(t, st, j.ID)
+		if final.Status == store.JobCanceled && ran.Load() {
+			t.Fatalf("第 %d 轮：终态为 canceled 但任务体实际执行了", i)
+		}
+		if cancelErr != nil && !errors.Is(cancelErr, ErrNotCancelable) {
+			t.Fatalf("第 %d 轮：Cancel 返回非预期错误 %v", i, cancelErr)
+		}
+		if errors.Is(cancelErr, ErrNotCancelable) && final.Status == store.JobCanceled {
+			t.Fatalf("第 %d 轮：Cancel 报不可取消但任务最终却是 canceled", i)
+		}
+	}
+}
+
+// TestPeriodicRuntimePruneJobs 验证长驻运行期每满 pruneEvery (32) 个完成任务会自动清理旧记录，
+// 不依赖进程重启时的 Recover。
+func TestPeriodicRuntimePruneJobs(t *testing.T) {
+	svc, st := newTestService(t)
+	ctx := context.Background()
+
+	// 先在库里快速预置超过 keepFinished (300) 条历史已完成记录。
+	tx, err := st.DB().BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().Unix() - 1000
+	for i := 0; i < keepFinished+20; i++ {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO jobs (id, kind, title, status, progress, steps, created_at, finished_at)
+			VALUES (?, 'seed', 'old', ?, 100, '[]', ?, ?)`,
+			fmt.Sprintf("seed-%04d", i), store.JobSucceeded, now+int64(i), now+int64(i)); err != nil {
+			tx.Rollback()
+			t.Fatal(err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	// 运行恰好 pruneEvery 个轻量任务触发一次自动 PruneJobs。
+	var ids []string
+	for i := 0; i < pruneEvery; i++ {
+		j, err := svc.Submit(Spec{Kind: "live", Title: "触发清理"}, func(ctx context.Context, p *Progress) (Outcome, error) {
+			return Outcome{Summary: "ok"}, nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, j.ID)
+	}
+	for _, id := range ids {
+		waitFinished(t, st, id)
+	}
+	svc.Wait()
+
+	jobs, err := st.ListJobs(ctx, false, keepFinished+100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(jobs) > keepFinished {
+		t.Fatalf("运行期自动清理后残留任务数 = %d，期望不超过 %d", len(jobs), keepFinished)
 	}
 }

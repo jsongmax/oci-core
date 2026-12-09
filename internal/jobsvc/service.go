@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"ocicore/internal/i18n"
@@ -30,6 +31,8 @@ const (
 	defaultTimeout = 10 * time.Minute
 	// keepFinished 是保留的已结束任务条数。
 	keepFinished = 300
+	// pruneEvery 控制运行期每隔多少个结束任务触发一次 PruneJobs，防止长驻进程表无限膨胀。
+	pruneEvery = 32
 )
 
 // ErrNotCancelable 表示任务已经开始执行，不能取消。
@@ -66,10 +69,11 @@ type Deps struct {
 
 // Service 管理后台任务。
 type Service struct {
-	st       *store.Store
-	onChange func(job store.Job)
-	sem      chan struct{}
-	wg       sync.WaitGroup
+	st            *store.Store
+	onChange      func(job store.Job)
+	sem           chan struct{}
+	wg            sync.WaitGroup
+	finishedCount atomic.Uint64
 
 	mu sync.Mutex
 	// pending 是排队中任务的取消函数。
@@ -155,9 +159,14 @@ func (s *Service) Wait() {
 func (s *Service) Cancel(ctx context.Context, id string) error {
 	s.mu.Lock()
 	cancel, ok := s.pending[id]
+	if ok {
+		// 在持锁状态下触发取消，与 run() 里的 s.mu 临界区严格互斥：
+		// 要么 Cancel 先拿到锁取消成功、run() 必然观测到 ctx.Err() != nil 并退出；
+		// 要么 run() 先拿到锁摘除 pending 开始执行、Cancel 必然观测到 ok == false 并返回 ErrNotCancelable。
+		cancel()
+	}
 	s.mu.Unlock()
 	if ok {
-		cancel()
 		return nil
 	}
 	job, err := s.st.GetJob(ctx, id)
@@ -173,29 +182,52 @@ func (s *Service) Cancel(ctx context.Context, id string) error {
 func (s *Service) run(ctx context.Context, cancel context.CancelFunc, job *store.Job,
 	key string, timeout time.Duration, fn Func) {
 	defer cancel()
+	defer s.maybePruneFinished()
 
 	p := &Progress{svc: s, job: job}
 
 	// 排队：先拿同实例的锁，再拿全局并发名额。顺序固定，不会互相等死。
-	unlock, ok := s.lockKey(ctx, key)
+	var (
+		unlock func()
+		ok     bool
+	)
+	if ctx.Err() == nil {
+		unlock, ok = s.lockKey(ctx, key)
+	}
 	if ok {
-		defer unlock()
-		select {
-		case s.sem <- struct{}{}:
-			defer func() { <-s.sem }()
-		case <-ctx.Done():
+		if ctx.Err() != nil {
+			unlock()
 			ok = false
+		} else {
+			select {
+			case s.sem <- struct{}{}:
+			case <-ctx.Done():
+				unlock()
+				ok = false
+			}
 		}
 	}
 
 	s.mu.Lock()
-	delete(s.pending, job.ID)
+	if ok && ctx.Err() != nil {
+		<-s.sem
+		unlock()
+		ok = false
+	}
+	if ok {
+		delete(s.pending, job.ID)
+	}
 	s.mu.Unlock()
 
 	if !ok {
 		p.finish(store.JobCanceled, Outcome{}, i18n.Err("job.canceled_before_start"))
+		s.mu.Lock()
+		delete(s.pending, job.ID)
+		s.mu.Unlock()
 		return
 	}
+	defer unlock()
+	defer func() { <-s.sem }()
 
 	now := time.Now()
 	p.mu.Lock()
@@ -238,8 +270,20 @@ func (s *Service) AcquireKey(ctx context.Context, key string) (func(), error) {
 	return unlock, nil
 }
 
+func (s *Service) maybePruneFinished() {
+	if s.finishedCount.Add(1)%pruneEvery != 0 {
+		return
+	}
+	if err := s.st.PruneJobs(context.Background(), keepFinished); err != nil {
+		slog.Warn("清理旧任务失败", "err", err)
+	}
+}
+
 // lockKey 获取某个键的独占锁。key 为空时不加锁。
 func (s *Service) lockKey(ctx context.Context, key string) (func(), bool) {
+	if ctx.Err() != nil {
+		return nil, false
+	}
 	if key == "" {
 		return func() {}, true
 	}
