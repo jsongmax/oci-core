@@ -5,8 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log/slog"
 	"net/http"
+	"sort"
 	"strings"
 	"time"
 
@@ -453,6 +453,13 @@ func (s *Server) handleDismissInstanceError(w http.ResponseWriter, r *http.Reque
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
+const (
+	// sseWriteTimeout 限制单次 SSE 事件或心跳写出的时长，防止半开死连接永久阻塞写协程。
+	sseWriteTimeout = 10 * time.Second
+	// defaultSSEHeartbeat 是默认的 SSE 心跳与会话复核间隔。
+	defaultSSEHeartbeat = 25 * time.Second
+)
+
 // handleEvents 是 SSE 事件流。
 //
 // 选 SSE 而非 WebSocket：事件只需要服务端推给客户端，是单向的。
@@ -463,40 +470,44 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "no_streaming", i18n.M("api.no_streaming"))
 		return
 	}
-
-	// 解除这条响应的写超时。
-	//
-	// http.Server 上配了 WriteTimeout（保护普通接口不被慢客户端拖住），
-	// 而那是从请求被接受起算的**绝对**截止时间，不是空闲计时器。SSE 是一个
-	// 永不结束的响应，于是每隔 WriteTimeout 就被服务端自己掐断一次——下面那个
-	// 25 秒心跳一点忙都帮不上，它防的是中间代理的空闲超时，不是这个。
-	//
-	// 表现是浏览器控制台每分钟冒一条 ERR_HTTP2_PROTOCOL_ERROR 200 (OK)：
-	// 响应头早发出去了所以是 200，流被中途重置所以是 protocol error。
-	// 功能上 EventSource 会自己重连，但每次都断掉几秒的实时推送。
-	if err := http.NewResponseController(w).SetWriteDeadline(time.Time{}); err != nil {
-		// 拿不到底层连接时只记一笔，不影响这条流本身——大不了退回到
-		// 每 WriteTimeout 断一次重连，和修之前一样。
-		slog.Debug("SSE 无法解除写超时", "err", err)
+	if s.instances == nil || s.instances.Bus() == nil {
+		writeError(w, http.StatusServiceUnavailable, "unavailable", i18n.M("api.no_streaming"))
+		return
 	}
 
+	rc := http.NewResponseController(w)
+
+	// 按单次写出刷新写超时，而不再永久置零：
+	//
+	// http.Server 上配了 WriteTimeout（从请求头读完起算的绝对截止时间），
+	// 不覆盖的话每隔 WriteTimeout 就会把长连接掐断；但如果把截止时间永久清零，
+	// 客户端断网未发 FIN/RST（半开连接）把内核发送缓冲区塞满后，写操作会一直卡到
+	// OS TCP 重传超时。每次写+Flush 前设 10 秒上限、完成后清零，两头都兼顾。
 	h := w.Header()
 	h.Set("Content-Type", "text/event-stream")
 	h.Set("Cache-Control", "no-cache")
 	h.Set("Connection", "keep-alive")
 	// 关掉 Nginx 的响应缓冲，否则事件会被攒着一起发，实时性全没了。
 	h.Set("X-Accel-Buffering", "no")
-	w.WriteHeader(http.StatusOK)
 
 	events, unsubscribe := s.instances.Bus().Subscribe()
 	defer unsubscribe()
 	lang := langOf(w)
 
-	fmt.Fprintf(w, "retry: 3000\n\n")
+	_ = rc.SetWriteDeadline(time.Now().Add(sseWriteTimeout))
+	w.WriteHeader(http.StatusOK)
+	if _, err := fmt.Fprintf(w, "retry: 3000\n\n"); err != nil {
+		return
+	}
 	flusher.Flush()
+	_ = rc.SetWriteDeadline(time.Time{})
 
-	// 心跳防止中间的代理因为长时间无数据而掐断连接。
-	heartbeat := time.NewTicker(25 * time.Second)
+	// 心跳防止中间的代理因为长时间无数据而掐断连接，同时定期复核会话是否已被撤销。
+	hbInterval := s.sseHeartbeat
+	if hbInterval <= 0 {
+		hbInterval = defaultSSEHeartbeat
+	}
+	heartbeat := time.NewTicker(hbInterval)
 	defer heartbeat.Stop()
 
 	for {
@@ -514,12 +525,24 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 			}
 			// 每条连接按自己的语言展开（前端切换语言时会带新语言重连）。
 			data = i18n.RenderJSON(lang, data)
-			fmt.Fprintf(w, "event: %s\ndata: %s\n\n", e.Type, data)
+			_ = rc.SetWriteDeadline(time.Now().Add(sseWriteTimeout))
+			if _, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", e.Type, data); err != nil {
+				return
+			}
 			flusher.Flush()
+			_ = rc.SetWriteDeadline(time.Time{})
 
 		case <-heartbeat.C:
-			fmt.Fprint(w, ": ping\n\n")
+			sess, user, _, valid := s.loadSession(r)
+			if !valid || (user.TOTPEnabled && !sess.TOTPVerified) {
+				return
+			}
+			_ = rc.SetWriteDeadline(time.Now().Add(sseWriteTimeout))
+			if _, err := fmt.Fprintf(w, ": ping\n\n"); err != nil {
+				return
+			}
 			flusher.Flush()
+			_ = rc.SetWriteDeadline(time.Time{})
 		}
 	}
 }
@@ -602,6 +625,7 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 	for region := range regionSet {
 		resp.Regions = append(resp.Regions, region)
 	}
+	sort.Strings(resp.Regions)
 
 	// 停止的实例值得提一句：免费额度的机器被 Oracle 回收前
 	// 通常先表现为异常停止，早点发现还有救。

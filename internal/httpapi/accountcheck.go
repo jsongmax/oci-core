@@ -166,6 +166,7 @@ func (s *Server) RunAuditPruner(ctx context.Context) {
 
 	// 启动时先跑一次：容器可能几天才重启一次，等满 24 小时太久。
 	s.pruneAuditOnce(ctx)
+	s.pruneHuntTasksOnce(ctx)
 
 	for {
 		select {
@@ -173,7 +174,27 @@ func (s *Server) RunAuditPruner(ctx context.Context) {
 			return
 		case <-ticker.C:
 			s.pruneAuditOnce(ctx)
+			s.pruneHuntTasksOnce(ctx)
 		}
+	}
+}
+
+// maxRetainedHuntTasks 是已结束（succeeded / failed）守候任务的保留条数上限。
+const maxRetainedHuntTasks = 200
+
+func (s *Server) pruneHuntTasksOnce(ctx context.Context) {
+	if s.st == nil {
+		return
+	}
+	n, err := s.st.PruneHuntTasks(ctx, maxRetainedHuntTasks)
+	if err != nil {
+		if ctx.Err() == nil {
+			slog.Warn("清理历史守候任务失败", "err", err)
+		}
+		return
+	}
+	if n > 0 {
+		slog.Info("已清理历史守候任务", "count", n, "keep", maxRetainedHuntTasks)
 	}
 }
 

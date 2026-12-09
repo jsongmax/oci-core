@@ -239,6 +239,11 @@ func (s *Server) handleCreateHuntTask(w http.ResponseWriter, r *http.Request) {
 		ExpiresAt:        time.Now().Add(time.Duration(hours) * time.Hour),
 	})
 	if err != nil {
+		if errors.Is(err, store.ErrHuntAlreadyRunning) {
+			writeError(w, http.StatusConflict, "hunt_already_running",
+				i18n.M("api.hunt_running"))
+			return
+		}
 		writeStoreError(w, err)
 		return
 	}
@@ -280,9 +285,21 @@ func (s *Server) handleSetHuntState(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "not_found", i18n.M("api.hunt_missing"))
 		return
 	}
+	if errors.Is(err, store.ErrHuntAlreadyRunning) {
+		writeError(w, http.StatusConflict, "hunt_already_running",
+			i18n.M("api.hunt_running"))
+		return
+	}
+	if errors.Is(err, store.ErrHuntInvalidState) {
+		writeError(w, http.StatusConflict, "invalid_state", err.Error())
+		return
+	}
 	if err != nil {
 		writeStoreError(w, err)
 		return
+	}
+	if state == store.HuntPaused && s.hunter != nil {
+		s.hunter.CancelTask(id)
 	}
 
 	user := userFrom(r.Context())
@@ -308,8 +325,15 @@ func (s *Server) handleDeleteHuntTask(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := s.st.DeleteHuntTask(r.Context(), id); err != nil {
+		if errors.Is(err, store.ErrHuntNotFound) {
+			writeError(w, http.StatusNotFound, "not_found", i18n.M("api.hunt_missing"))
+			return
+		}
 		writeStoreError(w, err)
 		return
+	}
+	if s.hunter != nil {
+		s.hunter.CancelTask(id)
 	}
 
 	user := userFrom(r.Context())
@@ -375,6 +399,7 @@ func (s *Server) onHuntLaunched(ctx context.Context, task *store.HuntTask,
 // 这个功能的价值就在于"人不用盯着"，那么结果必须主动送达；
 // 只写进面板等于要求用户定期回来看，等于没做。
 func (s *Server) onHuntEvent(ctx context.Context, event, title, body string) {
+	s.pruneHuntTasksOnce(ctx)
 	ev := notify.EventHuntStopped
 	if event == "hunt.succeeded" {
 		ev = notify.EventHuntSucceeded

@@ -2,11 +2,9 @@ package httpapi
 
 import (
 	"context"
-	"encoding/csv"
 	"errors"
 	"log/slog"
 	"net/http"
-	"strconv"
 	"strings"
 	"time"
 
@@ -135,8 +133,10 @@ func (s *Server) handleUpdateAccount(w http.ResponseWriter, r *http.Request) {
 			i18n.M("api.empty_key"))
 		return
 	}
-	// 启停账号与轮换密钥对应前端的 L2 确认；改别名、颜色之类不算。
-	if (req.Enabled != nil || req.PrivateKeyPem != nil) && !s.requireDangerTOTP(w, r) {
+	// 启停账号、轮换凭据（私钥/指纹/UserOCID）与修改代理均会改变认证身份或出网链路，
+	// 归入危险操作复核；仅改别名、颜色之类不算。
+	if (req.Enabled != nil || req.PrivateKeyPem != nil || req.ProxyUrl != nil || req.UserOcid != nil || req.Fingerprint != nil) &&
+		!s.requireDangerTOTP(w, r) {
 		return
 	}
 
@@ -173,6 +173,15 @@ func (s *Server) handleUpdateAccount(w http.ResponseWriter, r *http.Request) {
 	// 换私钥时清缓存，改 UserOCID、默认区域或代理时同样会中招。
 	// 更新成功后一律清掉，下次调用重建客户端（一次 RSA 解析的开销）。
 	s.conns.Invalidate(acc.ID)
+	if s.quotas != nil {
+		s.quotas.invalidate(acc.ID)
+	}
+	if s.resources != nil {
+		s.resources.invalidate(acc.ID)
+	}
+	if s.billing != nil {
+		s.billing.Invalidate(acc.ID)
+	}
 	_ = s.st.Audit(r.Context(), store.AuditEntry{
 		UserID: user.ID, Action: action, AccountID: acc.ID,
 		Target: acc.Alias, IP: s.clientIP(r),
@@ -201,8 +210,17 @@ func (s *Server) handleDeleteAccount(w http.ResponseWriter, r *http.Request) {
 		writeStoreError(w, err)
 		return
 	}
-	// 丢掉缓存的客户端，避免已删除账号的私钥继续留在内存里。
+	// 丢掉缓存的客户端、配额、账单与资源汇总，避免已删除账号的私钥或数据继续留在内存里。
 	s.conns.Invalidate(id)
+	if s.quotas != nil {
+		s.quotas.invalidate(id)
+	}
+	if s.resources != nil {
+		s.resources.invalidate(id)
+	}
+	if s.billing != nil {
+		s.billing.Invalidate(id)
+	}
 
 	user := userFrom(r.Context())
 	_ = s.st.Audit(r.Context(), store.AuditEntry{
@@ -384,83 +402,22 @@ func (s *Server) decodeDraft(w http.ResponseWriter, r *http.Request) (accountsvc
 		}
 		req.ProxyUrl = u
 	}
-	return accountsvc.Draft{
+	draft := accountsvc.Draft{
 		TenancyOCID:   req.TenancyOcid,
 		UserOCID:      req.UserOcid,
 		Fingerprint:   req.Fingerprint,
 		PrivateKeyPEM: req.PrivateKeyPem,
 		Region:        req.Region,
 		ProxyURL:      req.ProxyUrl,
-	}, true
+	}
+	if allowPriv, allowedNets, explicit := s.proxyGuardConfig(); explicit {
+		draft.AllowPrivateProxy = &allowPriv
+		draft.ProxyAllowedNets = allowedNets
+	}
+	return draft, true
 }
 
-// ---- 审计与区域 ----
-
-func (s *Server) handleListAudit(w http.ResponseWriter, r *http.Request) {
-	q := r.URL.Query()
-	limit, _ := strconv.Atoi(q.Get("limit"))
-	beforeID, _ := strconv.ParseInt(q.Get("beforeId"), 10, 64)
-
-	filter := store.AuditFilter{
-		AccountID: q.Get("accountId"),
-		Action:    q.Get("action"),
-		Limit:     limit,
-		BeforeID:  beforeID,
-	}
-	entries, hasMore, err := s.st.ListAudit(r.Context(), filter)
-	if err != nil {
-		writeStoreError(w, err)
-		return
-	}
-
-	// total 只在第一页给：翻页时再数一遍纯属浪费，总数也不会因为翻页而变。
-	resp := map[string]any{"entries": entries, "hasMore": hasMore}
-	if beforeID == 0 {
-		if total, err := s.st.CountAudit(r.Context(), filter); err == nil {
-			resp["total"] = total
-		}
-	}
-	writeJSON(w, http.StatusOK, resp)
-}
-
-// handleExportAudit 导出全部匹配的审计记录为 CSV。
-//
-// 走后端而不是让前端把已加载的那一页拼成文件：前端手里只有当前分页的
-// 内容，导出的东西会悄悄少掉绝大部分记录，而按钮上写的是「导出 CSV」。
-func (s *Server) handleExportAudit(w http.ResponseWriter, r *http.Request) {
-	q := r.URL.Query()
-	filter := store.AuditFilter{
-		AccountID: q.Get("accountId"),
-		Action:    q.Get("action"),
-	}
-
-	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
-	w.Header().Set("Content-Disposition",
-		`attachment; filename="audit-`+time.Now().Format("2006-01-02")+`.csv"`)
-
-	cw := csv.NewWriter(w)
-	// UTF-8 BOM：Excel 不认无 BOM 的 UTF-8，中文会显示成乱码。
-	_, _ = w.Write([]byte{0xEF, 0xBB, 0xBF})
-	lang := langOf(w)
-	_ = cw.Write([]string{i18n.T(lang, "csv.time"), i18n.T(lang, "csv.action"), i18n.T(lang, "csv.account"), i18n.T(lang, "csv.target"), i18n.T(lang, "csv.detail"), i18n.T(lang, "csv.ip"), i18n.T(lang, "csv.result")})
-
-	err := s.st.EachAudit(r.Context(), filter, func(e store.AuditEntry) error {
-		return cw.Write([]string{
-			e.CreatedAt.Format("2006-01-02 15:04:05"),
-			e.Action, e.AccountID, i18n.Render(lang, e.Target), i18n.Render(lang, e.Detail), e.IP, e.Result,
-		})
-	})
-	cw.Flush()
-	if err != nil {
-		// 响应头和部分内容已经发出去了，改不了状态码。记日志，让客户端
-		// 拿到一个内容不完整的文件——总比装作成功要好。
-		slog.Error("导出审计日志中断", "err", err)
-		return
-	}
-	if err := cw.Error(); err != nil {
-		slog.Error("写出审计 CSV 失败", "err", err)
-	}
-}
+// ---- 区域列表 ----
 
 func (s *Server) handleListRegions(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"regions": ociclient.KnownRegions()})
@@ -476,19 +433,6 @@ func (s *Server) writeAccountInputError(w http.ResponseWriter, err error) {
 	default:
 		writeStoreError(w, err)
 	}
-}
-
-// isValidationError 判断错误是否来自输入校验。
-// store 层的校验错误都是 errors.New / fmt.Errorf 构造的普通错误，
-// 与 ErrNotFound / ErrConflict 这两个哨兵值区分开即可。
-func isValidationError(err error) bool {
-	if err == nil {
-		return false
-	}
-	if strings.Contains(err.Error(), "store: ") {
-		return false
-	}
-	return true
 }
 
 // writeOCIError 把 OCI 调用失败转成响应，保留原始错误码与处理建议。

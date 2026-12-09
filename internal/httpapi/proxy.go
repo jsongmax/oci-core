@@ -214,9 +214,15 @@ func (s *Server) handleCheckProxies(w http.ResponseWriter, r *http.Request) {
 	}
 
 	regions := s.proxyCheckRegions(ctx)
-	checker := proxypool.NewChecker(proxypool.DefaultCheckTimeout)
+	var checkerOpts []proxypool.CheckerOption
+	if allowPriv, allowedNets, explicit := s.proxyGuardConfig(); explicit {
+		checkerOpts = append(checkerOpts, proxypool.WithProxyGuard(allowPriv, allowedNets))
+	}
+	checker := proxypool.NewChecker(proxypool.DefaultCheckTimeout, checkerOpts...)
 
 	// 整批的时间上限：单条超时 10 秒，六路并发，留足余量。
+	// Server 的默认 WriteTimeout 为 60 秒，这里显式延长到 105 秒，防止 90 秒整批检测在 60 秒被掐断。
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(105 * time.Second))
 	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
 

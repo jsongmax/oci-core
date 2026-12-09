@@ -160,7 +160,7 @@ func (s *Server) handleUpdatePasswordPolicy(w http.ResponseWriter, r *http.Reque
 		writeError(w, http.StatusBadRequest, "invalid_input", i18n.M("api.pp.no_value"))
 		return
 	}
-	if req.Days != nil && (*req.Days < 0 || *req.Days > 3650) {
+	if req.Days != nil && (*req.Days < 1 || *req.Days > 3650) {
 		writeError(w, http.StatusBadRequest, "invalid_input", i18n.M("api.pp.range"))
 		return
 	}

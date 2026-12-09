@@ -67,6 +67,24 @@ func (d *dangerElevations) grant(token string) {
 	d.until[elevationKey(token)] = now.Add(dangerElevationTTL)
 }
 
+func (d *dangerElevations) revoke(token string) {
+	if d == nil || token == "" {
+		return
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	delete(d.until, elevationKey(token))
+}
+
+func (d *dangerElevations) clear() {
+	if d == nil {
+		return
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.until = make(map[string]time.Time)
+}
+
 // requireDangerTOTP 在开关打开时校验危险操作的验证码。
 //
 // 返回 false 时已经写好了响应。全部拒绝都用 403 而不是 401：401 会让前端
@@ -98,9 +116,13 @@ func (s *Server) requireDangerTOTP(w http.ResponseWriter, r *http.Request) bool 
 		return false
 	}
 
-	// 与登录第二步共用限流：复核同样是在猜 6 位数字。
+	// 与登录第二步共用按 IP 与按用户的双维限流：复核同样是在猜 6 位数字。
 	ip := s.clientIP(r)
 	if allowed, _ := s.logins.Reserve("totp:" + ip); !allowed {
+		writeError(w, http.StatusTooManyRequests, "rate_limited", i18n.M("api.rate_limited"))
+		return false
+	}
+	if allowed, _ := s.logins.Reserve("totp-user:" + user.ID); !allowed {
 		writeError(w, http.StatusTooManyRequests, "rate_limited", i18n.M("api.rate_limited"))
 		return false
 	}
@@ -121,6 +143,7 @@ func (s *Server) requireDangerTOTP(w http.ResponseWriter, r *http.Request) bool 
 	}
 
 	s.logins.Reset("totp:" + ip)
+	s.logins.Reset("totp-user:" + user.ID)
 	s.elevations.grant(token)
 	return true
 }

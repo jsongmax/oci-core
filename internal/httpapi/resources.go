@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"ocicore/internal/i18n"
@@ -18,7 +19,10 @@ import (
 // 一次汇总在每个区域要发十来个调用（每个可用域还要分别查引导卷与临时 IP），
 // 多区域账号轻松上百次。资源页是「盘点」用的，两分钟的滞后完全可以接受；
 // 用户刚删完东西想看结果时，页面上的「刷新」会带 refresh=true 绕过缓存。
-const resourcesTTL = 2 * time.Minute
+const (
+	resourcesTTL             = 2 * time.Minute
+	maxResourcesCacheEntries = 256
+)
 
 // ResourceVolume 是一块引导卷或块存储卷，带上它挂在哪台实例上。
 type ResourceVolume struct {
@@ -149,31 +153,48 @@ type AccountResources struct {
 	FetchedAt          time.Time          `json:"fetchedAt"`
 }
 
+type resourcesFlight struct {
+	done chan struct{}
+	val  *AccountResources
+	err  error
+}
+
 type resourcesCache struct {
-	mu      sync.Mutex
-	entries map[string]*AccountResources
+	mu       sync.Mutex
+	entries  map[string]*AccountResources
+	inflight map[string]*resourcesFlight
+	maxKeys  int
 }
 
 func newResourcesCache() *resourcesCache {
-	return &resourcesCache{entries: make(map[string]*AccountResources)}
+	return &resourcesCache{
+		entries:  make(map[string]*AccountResources),
+		inflight: make(map[string]*resourcesFlight),
+		maxKeys:  maxResourcesCacheEntries,
+	}
 }
 
 func (c *resourcesCache) get(key string) (*AccountResources, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	e, ok := c.entries[key]
-	if !ok || time.Since(e.FetchedAt) > resourcesTTL {
+	if !ok {
+		return nil, false
+	}
+	if time.Since(e.FetchedAt) > resourcesTTL {
+		delete(c.entries, key)
 		return nil, false
 	}
 	return e, true
 }
 
-// invalidate 丢掉一个账号的全部缓存（各种区域组合都算）。清理操作成功后调用。
+// invalidate 丢掉一个账号的全部缓存（各种区域组合都算）。清理操作或删除账号成功后调用。
 func (c *resourcesCache) invalidate(accountID string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	prefix := accountID + "|"
 	for k := range c.entries {
-		if strings.HasPrefix(k, accountID+"|") {
+		if strings.HasPrefix(k, prefix) {
 			delete(c.entries, k)
 		}
 	}
@@ -182,7 +203,91 @@ func (c *resourcesCache) invalidate(accountID string) {
 func (c *resourcesCache) put(key string, v *AccountResources) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	now := time.Now()
+	c.evictLocked(now, key)
 	c.entries[key] = v
+}
+
+func (c *resourcesCache) evictLocked(now time.Time, incomingKey string) {
+	for k, e := range c.entries {
+		if now.Sub(e.FetchedAt) > resourcesTTL {
+			delete(c.entries, k)
+		}
+	}
+	if _, exists := c.entries[incomingKey]; exists || c.maxKeys <= 0 || len(c.entries) < c.maxKeys {
+		return
+	}
+	var (
+		oldestKey  string
+		oldestTime time.Time
+		first      = true
+	)
+	for k, e := range c.entries {
+		if first || e.FetchedAt.Before(oldestTime) {
+			oldestKey = k
+			oldestTime = e.FetchedAt
+			first = false
+		}
+	}
+	if !first {
+		delete(c.entries, oldestKey)
+	}
+}
+
+func (c *resourcesCache) do(ctx context.Context, key string, refresh bool, fn func() (*AccountResources, bool, error)) (*AccountResources, error) {
+	c.mu.Lock()
+	if !refresh {
+		if e, ok := c.entries[key]; ok {
+			if time.Since(e.FetchedAt) <= resourcesTTL {
+				c.mu.Unlock()
+				return e, nil
+			}
+			delete(c.entries, key)
+		}
+	}
+	if flight, ok := c.inflight[key]; ok {
+		c.mu.Unlock()
+		select {
+		case <-flight.done:
+			return flight.val, flight.err
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	flight := &resourcesFlight{done: make(chan struct{})}
+	c.inflight[key] = flight
+	c.mu.Unlock()
+
+	val, cacheable, err := fn()
+	if err == nil && cacheable && val != nil {
+		c.put(key, val)
+	}
+
+	c.mu.Lock()
+	flight.val = val
+	flight.err = err
+	delete(c.inflight, key)
+	close(flight.done)
+	c.mu.Unlock()
+	return val, err
+}
+
+func isAllowedAccountRegion(acc *store.Account, region string) bool {
+	if region == "" {
+		return false
+	}
+	if region == acc.DefaultRegion || region == acc.HomeRegion {
+		return true
+	}
+	if len(acc.SubscribedRegions) > 0 {
+		for _, r := range acc.SubscribedRegions {
+			if r == region {
+				return true
+			}
+		}
+		return false
+	}
+	return ociclient.IsKnownRegion(region)
 }
 
 // handleAccountResources 汇总一个账号在各区域的资源。
@@ -203,18 +308,16 @@ func (s *Server) handleAccountResources(w http.ResponseWriter, r *http.Request) 
 	if len(regions) == 0 && acc.DefaultRegion != "" {
 		regions = []string{acc.DefaultRegion}
 	}
-	if only := ociclient.NormalizeRegion(r.URL.Query().Get("region")); only != "" {
+	if rawRegion := strings.TrimSpace(r.URL.Query().Get("region")); rawRegion != "" {
+		only := ociclient.NormalizeRegion(rawRegion)
+		if only == "" || !isAllowedAccountRegion(acc, only) {
+			writeError(w, http.StatusBadRequest, "invalid_region",
+				i18n.M("api.cloud_audit.invalid_region", rawRegion))
+			return
+		}
 		regions = []string{only}
 	}
 	refresh := r.URL.Query().Get("refresh") == "true"
-
-	key := acc.ID + "|" + strings.Join(regions, ",")
-	if !refresh {
-		if cached, ok := s.resources.get(key); ok {
-			writeJSON(w, http.StatusOK, cached)
-			return
-		}
-	}
 
 	client, err := s.conns.For(r.Context(), acc)
 	if err != nil {
@@ -222,22 +325,34 @@ func (s *Server) handleAccountResources(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
-	defer cancel()
+	key := acc.ID + "|" + strings.Join(regions, ",")
+	out, err := s.resources.do(r.Context(), key, refresh, func() (*AccountResources, bool, error) {
+		// 略短于 http.Server.WriteTimeout (60s)，确保超时时能赶在套接字被强制掐断前返回 JSON 错误。
+		fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 50*time.Second)
+		defer cancel()
 
-	insts, err := s.st.ListInstances(ctx, store.InstanceFilter{AccountIDs: []string{acc.ID}})
+		insts, err := s.st.ListInstances(fetchCtx, store.InstanceFilter{AccountIDs: []string{acc.ID}})
+		if err != nil {
+			return nil, false, err
+		}
+		res, cacheable := s.collectResourcesWithStatus(fetchCtx, client, acc, regions, insts, refresh)
+		return res, cacheable, nil
+	})
 	if err != nil {
 		writeStoreError(w, err)
 		return
 	}
-
-	out := s.collectResources(ctx, client, acc, regions, insts, refresh)
-	s.resources.put(key, out)
 	writeJSON(w, http.StatusOK, out)
 }
 
 func (s *Server) collectResources(ctx context.Context, client *ociclient.Client, acc *store.Account,
 	regions []string, insts []store.Instance, refreshQuota bool) *AccountResources {
+	res, _ := s.collectResourcesWithStatus(ctx, client, acc, regions, insts, refreshQuota)
+	return res
+}
+
+func (s *Server) collectResourcesWithStatus(ctx context.Context, client *ociclient.Client, acc *store.Account,
+	regions []string, insts []store.Instance, refreshQuota bool) (*AccountResources, bool) {
 
 	out := &AccountResources{
 		AccountID: acc.ID, Regions: regions, FetchedAt: time.Now(),
@@ -281,10 +396,14 @@ func (s *Server) collectResources(ctx context.Context, client *ociclient.Client,
 	ref := func(id string) ResourceRef { return ResourceRef{InstanceID: id, Name: names[id]} }
 
 	var (
-		mu sync.Mutex
-		wg sync.WaitGroup
+		mu          sync.Mutex
+		wg          sync.WaitGroup
+		uncacheable atomic.Bool
 	)
 	fail := func(region, part string, err error) {
+		if isUncacheableOCIError(err) {
+			uncacheable.Store(true)
+		}
 		mu.Lock()
 		out.Errors = append(out.Errors, ResourceError{Region: region, Part: part, Error: shortOCIError(err)})
 		mu.Unlock()
@@ -294,7 +413,10 @@ func (s *Server) collectResources(ctx context.Context, client *ociclient.Client,
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		q := s.accountQuota(ctx, acc, refreshQuota)
+		q, okCache := s.accountQuotaWithStatus(ctx, acc, refreshQuota)
+		if !okCache {
+			uncacheable.Store(true)
+		}
 		mu.Lock()
 		out.Quota = q
 		mu.Unlock()
@@ -305,8 +427,14 @@ func (s *Server) collectResources(ctx context.Context, client *ociclient.Client,
 		wg.Add(1)
 		go func(region string) {
 			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				uncacheable.Store(true)
+				fail(region, "region", ctx.Err())
+				return
+			}
 			rr := collectRegion(ctx, client, acc.CompartmentOCID, region, ref, byIP, fail)
 			mu.Lock()
 			out.Volumes = append(out.Volumes, rr.volumes...)
@@ -355,7 +483,7 @@ func (s *Server) collectResources(ctx context.Context, client *ociclient.Client,
 	sort.Slice(out.Errors, func(i, j int) bool {
 		return out.Errors[i].Region+out.Errors[i].Part < out.Errors[j].Region+out.Errors[j].Part
 	})
-	return out
+	return out, !uncacheable.Load()
 }
 
 type regionResources struct {

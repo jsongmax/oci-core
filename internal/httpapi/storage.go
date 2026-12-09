@@ -97,6 +97,9 @@ func (s *Server) handleUpdateBootVolume(w http.ResponseWriter, r *http.Request) 
 		}
 
 		s.syncBootVolumeCache(ctx, updated)
+		if s.resources != nil && accountID != "" {
+			s.resources.invalidate(accountID)
+		}
 
 		change := describeVolumeChange(current.SizeInGBs, current.VpusPerGB, updated.SizeInGBs, updated.VpusPerGB)
 		s.audit(who, store.AuditEntry{
@@ -127,18 +130,12 @@ func (s *Server) handleUpdateVolume(w http.ResponseWriter, r *http.Request) {
 	}
 
 	volumeID := r.PathValue("id")
-
-	// 块存储没有单独的 Get 接口封装，从列表里定位当前值做校验。
-	var current *ociclient.Volume
-	if volumes, err := client.ListVolumes(r.Context(), region, ""); err == nil {
-		for i := range volumes {
-			if volumes[i].ID == volumeID {
-				current = &volumes[i]
-				break
-			}
-		}
+	current, err := client.GetVolume(r.Context(), region, volumeID)
+	if err != nil {
+		writeOCIError(w, err)
+		return
 	}
-	if current != nil && req.SizeInGBs > 0 {
+	if req.SizeInGBs > 0 {
 		if err := ociclient.ValidateVolumeResize(current.SizeInGBs, req.SizeInGBs); err != nil {
 			writeError(w, http.StatusBadRequest, "invalid_size", err.Error())
 			return
@@ -153,10 +150,7 @@ func (s *Server) handleUpdateVolume(w http.ResponseWriter, r *http.Request) {
 
 	accountID := r.URL.Query().Get("accountId")
 	who := s.actorOf(r)
-	name := volumeID
-	if current != nil {
-		name = orText(current.DisplayName, volumeID)
-	}
+	name := orText(current.DisplayName, volumeID)
 
 	s.submitJob(w, jobsvc.Spec{
 		Kind: jobVolumeUpdate, Title: i18n.M("api.edit_block_title", name), AccountID: accountID,
@@ -171,44 +165,40 @@ func (s *Server) handleUpdateVolume(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return jobsvc.Outcome{}, err
 		}
+		if s.resources != nil && accountID != "" {
+			s.resources.invalidate(accountID)
+		}
 
+		change := describeVolumeChange(current.SizeInGBs, current.VpusPerGB, updated.SizeInGBs, updated.VpusPerGB)
 		s.audit(who, store.AuditEntry{
-			Action: "volume_update", AccountID: accountID, Target: updated.DisplayName,
+			Action: "volume_update", AccountID: accountID, Target: updated.DisplayName, Detail: change,
 		})
 
-		summary := i18n.M("api.saved")
-		var notice string
-		if current != nil {
-			notice = noticeForResize(current.SizeInGBs, updated.SizeInGBs)
-			summary = describeVolumeChange(current.SizeInGBs, current.VpusPerGB, updated.SizeInGBs, updated.VpusPerGB)
-		}
+		notice := noticeForResize(current.SizeInGBs, updated.SizeInGBs)
 		if notice != "" {
 			p.Step(notice)
 		}
 		return jobsvc.Outcome{
-			Summary: summary,
+			Summary: change,
 			Result:  map[string]any{"volume": updated, "notice": notice},
 		}, nil
 	})
 }
 
-// syncBootVolumeCache 把引导卷的新容量写回实例缓存，
-// 让列表里的引导卷列立刻更新，不用等下一轮同步。
+// syncBootVolumeCache 把引导卷的新容量定向写回实例缓存，
+// 让列表里的引导卷列立刻更新，不触发全表扫描，也不冲刷 instances.synced_at。
 func (s *Server) syncBootVolumeCache(ctx context.Context, bv *ociclient.BootVolume) {
-	instances, err := s.st.ListInstances(ctx, store.InstanceFilter{})
+	if bv == nil || bv.ID == "" {
+		return
+	}
+	updated, err := s.st.UpdateInstanceBootVolume(ctx, bv.ID, bv.SizeInGBs, bv.VpusPerGB)
 	if err != nil {
 		return
 	}
-	for i := range instances {
-		if instances[i].BootVolumeID != bv.ID {
-			continue
+	if s.instances != nil && s.instances.Bus() != nil {
+		for i := range updated {
+			s.instances.Bus().Publish(instanceUpdatedEvent(&updated[i]))
 		}
-		instances[i].BootVolumeGB = bv.SizeInGBs
-		instances[i].BootVolumeVpus = bv.VpusPerGB
-		if err := s.st.UpsertInstance(ctx, instances[i]); err == nil {
-			s.instances.Bus().Publish(instanceUpdatedEvent(&instances[i]))
-		}
-		return
 	}
 }
 

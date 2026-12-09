@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"crypto/subtle"
 	"errors"
 	"log/slog"
 	"net/http"
@@ -16,17 +17,27 @@ import (
 // 不接受短口令；上限交给 argon2 处理，无需额外限制。
 const minPasswordLen = 10
 
+// totpPendingTTL 是尚未完成 TOTP 第二因子的"半登录"会话最长存活时间。
+const totpPendingTTL = 5 * time.Minute
+
+// maxAuditUsernameRunes 限制登录失败写入审计表的用户名长度，防止恶意超长输入污染日志与导出。
+const maxAuditUsernameRunes = 128
+
+// setupTokenHeader 允许非浏览器客户端通过请求头提交首次初始化引导令牌。
+const setupTokenHeader = "X-Setup-Token"
+
 // issuer 出现在验证器 App 的条目名里。
 const issuer = "OCI Core"
 
 // statusResponse 供前端在启动时判断该渲染哪个界面。
 type statusResponse struct {
-	SetupRequired bool   `json:"setupRequired"`
-	Authenticated bool   `json:"authenticated"`
-	TOTPRequired  bool   `json:"totpRequired"`
-	TOTPEnabled   bool   `json:"totpEnabled"`
-	Username      string `json:"username,omitempty"`
-	Version       string `json:"version"`
+	SetupRequired      bool   `json:"setupRequired"`
+	SetupTokenRequired bool   `json:"setupTokenRequired"`
+	Authenticated      bool   `json:"authenticated"`
+	TOTPRequired       bool   `json:"totpRequired"`
+	TOTPEnabled        bool   `json:"totpEnabled"`
+	Username           string `json:"username,omitempty"`
+	Version            string `json:"version"`
 }
 
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
@@ -35,7 +46,12 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		writeStoreError(w, err)
 		return
 	}
-	resp := statusResponse{SetupRequired: count == 0, Version: Version}
+	setupReq := count == 0
+	resp := statusResponse{
+		SetupRequired:      setupReq,
+		SetupTokenRequired: setupReq && s.expectedSetupToken() != "",
+		Version:            Version,
+	}
 
 	if sess, user, _, ok := s.loadSession(r); ok {
 		resp.Username = user.Username
@@ -52,12 +68,14 @@ var Version = "dev"
 // ---- 首次设置 ----
 
 type setupRequest struct {
-	Username string `json:"username"`
-	Password string `json:"password"`
+	Username   string `json:"username"`
+	Password   string `json:"password"`
+	SetupToken string `json:"setupToken"`
 }
 
 // handleSetup 创建第一个用户。仅在系统中还没有任何用户时可用——
-// 这是唯一的无鉴权写接口，因此必须严格守住"零用户"这个前提。
+// 这是唯一的无鉴权写接口，因此必须严格守住"零用户"这个前提，并在公网监听或配置了
+// OCICORE_SETUP_TOKEN 时要求提供引导令牌，防止部署到首次打开浏览器之间的抢注窗口。
 func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 	count, err := s.st.CountUsers(r.Context())
 	if err != nil {
@@ -65,6 +83,7 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if count > 0 {
+		s.clearSetupToken()
 		writeError(w, http.StatusConflict, "already_initialized", i18n.M("api.already_initialized"))
 		return
 	}
@@ -73,6 +92,28 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &req) {
 		return
 	}
+
+	if expected := s.expectedSetupToken(); expected != "" {
+		ip := s.clientIP(r)
+		if allowed, _ := s.logins.Reserve("setup:" + ip); !allowed {
+			writeError(w, http.StatusTooManyRequests, "rate_limited", i18n.M("api.rate_limited"))
+			return
+		}
+		provided := strings.TrimSpace(req.SetupToken)
+		if provided == "" {
+			provided = strings.TrimSpace(r.Header.Get(setupTokenHeader))
+		}
+		if provided == "" {
+			writeError(w, http.StatusForbidden, "invalid_setup_token", i18n.M("setup.token_required"))
+			return
+		}
+		if subtle.ConstantTimeCompare([]byte(provided), []byte(expected)) != 1 {
+			writeError(w, http.StatusForbidden, "invalid_setup_token", i18n.M("setup.invalid_token"))
+			return
+		}
+		s.logins.Reset("setup:" + ip)
+	}
+
 	req.Username = strings.TrimSpace(req.Username)
 	if req.Username == "" {
 		writeError(w, http.StatusBadRequest, "invalid_username", i18n.M("api.username_required"))
@@ -92,6 +133,7 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 	// 上面的 count 只是提前拒绝，真正守住"零用户"的是这条原子插入。
 	user, err := s.st.CreateFirstUser(r.Context(), req.Username, hash)
 	if errors.Is(err, store.ErrAlreadyInitialized) {
+		s.clearSetupToken()
 		writeError(w, http.StatusConflict, "already_initialized", i18n.M("api.already_initialized"))
 		return
 	}
@@ -99,6 +141,7 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 		writeStoreError(w, err)
 		return
 	}
+	s.clearSetupToken()
 
 	_ = s.st.Audit(r.Context(), store.AuditEntry{
 		UserID: user.ID, Action: "setup", Target: user.Username, IP: s.clientIP(r),
@@ -155,7 +198,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	// 否则接口就变成了用户名枚举器。
 	fail := func() {
 		_ = s.st.Audit(r.Context(), store.AuditEntry{
-			Action: "login", Target: req.Username, IP: ip, Result: store.ResultFail,
+			Action: "login", Target: truncateRunes(req.Username, maxAuditUsernameRunes), IP: ip, Result: store.ResultFail,
 		})
 		writeJSON(w, http.StatusUnauthorized, errorBody{
 			Code:    "invalid_credentials",
@@ -196,10 +239,14 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 启用了 TOTP 的用户先拿到"半登录"会话，只能调用 TOTP 校验接口。
+	// 启用了 TOTP 的用户先拿到 5 分钟有效期的"半登录"会话，只能调用 TOTP 校验与登出接口。
 	// 会话按口令校验前读到的用户快照签发；校验期间若启用了 TOTP 或改了口令，
 	// 快照已过时，拒绝这次登录而不是按旧状态放行。
-	if err := s.st.CreateLoginSession(r.Context(), user, token, ip, r.UserAgent(), s.cfg.SessionTTL); err != nil {
+	ttl := s.cfg.SessionTTL
+	if user.TOTPEnabled && (ttl <= 0 || ttl > totpPendingTTL) {
+		ttl = totpPendingTTL
+	}
+	if err := s.st.CreateLoginSession(r.Context(), user, token, ip, r.UserAgent(), ttl); err != nil {
 		if errors.Is(err, store.ErrAuthStateChanged) {
 			writeError(w, http.StatusConflict, "auth_state_changed", i18n.M("api.auth_changed"))
 			return
@@ -209,7 +256,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.logins.Reset(ip)
-	s.setSessionCookie(w, r, token)
+	s.setSessionCookieWithTTL(w, r, token, ttl)
 	_ = s.st.Audit(r.Context(), store.AuditEntry{
 		UserID: user.ID, Action: "login", Target: user.Username, IP: ip,
 	})
@@ -225,6 +272,7 @@ type totpRequest struct {
 }
 
 func (s *Server) handleTOTPVerify(w http.ResponseWriter, r *http.Request) {
+	sess := sessionFrom(r.Context())
 	user := userFrom(r.Context())
 	token := tokenFrom(r.Context())
 	ip := s.clientIP(r)
@@ -234,19 +282,43 @@ func (s *Server) handleTOTPVerify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	allowed, _ := s.logins.Reserve("totp:" + ip)
-	if !allowed {
+	sessKey := "totp-sess:" + elevationKey(token)
+	sessAllowed, sessRemaining := s.logins.Reserve(sessKey)
+	if !sessAllowed {
+		_ = s.st.DeleteSession(r.Context(), token)
+		s.clearSessionCookie(w, r)
+		s.logins.Reset(sessKey)
+		writeError(w, http.StatusUnauthorized, "unauthenticated", i18n.M("api.login_required"))
+		return
+	}
+	revokeHalfSessionIfExhausted := func() {
+		if (sess == nil || !sess.TOTPVerified) && sessRemaining == 0 {
+			_ = s.st.DeleteSession(r.Context(), token)
+			s.clearSessionCookie(w, r)
+			s.logins.Reset(sessKey)
+		}
+	}
+
+	if allowed, _ := s.logins.Reserve("totp:" + ip); !allowed {
+		revokeHalfSessionIfExhausted()
+		writeError(w, http.StatusTooManyRequests, "rate_limited", i18n.M("api.rate_limited"))
+		return
+	}
+	if allowed, _ := s.logins.Reserve("totp-user:" + user.ID); !allowed {
+		revokeHalfSessionIfExhausted()
 		writeError(w, http.StatusTooManyRequests, "rate_limited", i18n.M("api.rate_limited"))
 		return
 	}
 
 	var req totpRequest
 	if !decodeJSON(w, r, &req) {
+		revokeHalfSessionIfExhausted()
 		return
 	}
 
 	counter, ok := auth.VerifyTOTPWithCounter(user.TOTPSecret, req.Code, time.Now())
 	if !ok {
+		revokeHalfSessionIfExhausted()
 		_ = s.st.Audit(r.Context(), store.AuditEntry{
 			UserID: user.ID, Action: "totp_verify", IP: ip, Result: store.ResultFail,
 		})
@@ -261,6 +333,7 @@ func (s *Server) handleTOTPVerify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !fresh {
+		revokeHalfSessionIfExhausted()
 		writeError(w, http.StatusUnauthorized, "code_reused",
 			i18n.M("api.code_reused"))
 		return
@@ -270,7 +343,13 @@ func (s *Server) handleTOTPVerify(w http.ResponseWriter, r *http.Request) {
 		writeStoreError(w, err)
 		return
 	}
+	if s.cfg.SessionTTL > 0 {
+		_ = s.st.TouchSession(r.Context(), token, s.cfg.SessionTTL)
+		s.setSessionCookie(w, r, token)
+	}
 	s.logins.Reset("totp:" + ip)
+	s.logins.Reset("totp-user:" + user.ID)
+	s.logins.Reset(sessKey)
 	_ = s.st.Audit(r.Context(), store.AuditEntry{
 		UserID: user.ID, Action: "totp_verify", IP: ip,
 	})
@@ -284,6 +363,7 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 		writeStoreError(w, err)
 		return
 	}
+	s.elevations.revoke(token)
 	s.clearSessionCookie(w, r)
 	_ = s.st.Audit(r.Context(), store.AuditEntry{
 		UserID: user.ID, Action: "logout", IP: s.clientIP(r),
@@ -368,6 +448,7 @@ func (s *Server) handleTOTPEnable(w http.ResponseWriter, r *http.Request) {
 		writeStoreError(w, err)
 		return
 	}
+	s.elevations.clear()
 	if !s.reissueSession(w, r, user.ID, true) {
 		return
 	}
@@ -429,8 +510,11 @@ func (s *Server) handleTOTPDisable(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ip := s.clientIP(r)
-	allowed, _ := s.logins.Reserve("totp:" + ip)
-	if !allowed {
+	if allowed, _ := s.logins.Reserve("totp:" + ip); !allowed {
+		writeError(w, http.StatusTooManyRequests, "rate_limited", i18n.M("api.rate_limited"))
+		return
+	}
+	if allowed, _ := s.logins.Reserve("totp-user:" + user.ID); !allowed {
 		writeError(w, http.StatusTooManyRequests, "rate_limited", i18n.M("api.rate_limited"))
 		return
 	}
@@ -469,12 +553,14 @@ func (s *Server) handleTOTPDisable(w http.ResponseWriter, r *http.Request) {
 			i18n.M("api.code_reused"))
 		return
 	}
+	s.elevations.clear()
 	// DisableTOTP 已在同一事务里关掉了危险操作复核开关。
 	if !s.reissueSession(w, r, user.ID, false) {
 		return
 	}
 
 	s.logins.Reset("totp:" + ip)
+	s.logins.Reset("totp-user:" + user.ID)
 	_ = s.st.Audit(r.Context(), store.AuditEntry{
 		UserID: user.ID, Action: "totp_disable", IP: ip,
 	})
@@ -498,6 +584,10 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &req) {
 		return
 	}
+	if allowed, _ := s.logins.Reserve("pwchange:" + user.ID); !allowed {
+		writeError(w, http.StatusTooManyRequests, "rate_limited", i18n.M("api.rate_limited"))
+		return
+	}
 	ok, err := auth.VerifyPassword(req.Current, user.PasswordHash)
 	if err != nil {
 		writeHashError(w, "校验口令失败", err)
@@ -507,6 +597,7 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, "invalid_credentials", i18n.M("api.wrong_current_password"))
 		return
 	}
+	s.logins.Reset("pwchange:" + user.ID)
 	if len([]rune(req.New)) < minPasswordLen {
 		writeError(w, http.StatusBadRequest, "weak_password", i18n.M("api.new_password_short"))
 		return
@@ -522,6 +613,7 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 		writeStoreError(w, err)
 		return
 	}
+	s.elevations.clear()
 	s.clearSessionCookie(w, r)
 	_ = s.st.Audit(r.Context(), store.AuditEntry{
 		UserID: user.ID, Action: "change_password", IP: s.clientIP(r),
@@ -530,6 +622,20 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 		"ok":      true,
 		"message": i18n.M("api.password_updated"),
 	})
+}
+
+func truncateRunes(s string, max int) string {
+	if max <= 0 {
+		return ""
+	}
+	n := 0
+	for idx := range s {
+		if n == max {
+			return s[:idx]
+		}
+		n++
+	}
+	return s
 }
 
 func itoa(n int) string {
@@ -547,4 +653,24 @@ func itoa(n int) string {
 		n /= 10
 	}
 	return string(buf[i:])
+}
+
+// handleRevokeSessions 强制该用户的全部会话下线（含当前会话）。
+//
+// 对应设计规格里「会话管理与强制下线」。怀疑凭据泄露时这是第一件该做的事。
+func (s *Server) handleRevokeSessions(w http.ResponseWriter, r *http.Request) {
+	user := userFrom(r.Context())
+	if err := s.st.DeleteUserSessions(r.Context(), user.ID); err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	s.elevations.clear()
+	s.clearSessionCookie(w, r)
+	_ = s.st.Audit(r.Context(), store.AuditEntry{
+		UserID: user.ID, Action: "sessions_revoke_all", IP: s.clientIP(r),
+	})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":      true,
+		"message": i18n.M("api.sessions_revoked"),
+	})
 }

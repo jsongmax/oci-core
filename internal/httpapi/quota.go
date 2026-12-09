@@ -4,7 +4,9 @@ import (
 	"context"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"ocicore/internal/i18n"
@@ -17,7 +19,10 @@ import (
 // 配额变化很慢（只有创建/删除资源时才变），但每次查询要发 3–4 个 API 调用。
 // 缓存 5 分钟能让配额面板秒开，代价是刚创建完实例时可能看到旧数字——
 // 这点延迟远比每次刷新都等两秒可接受。
-const quotaTTL = 5 * time.Minute
+const (
+	quotaTTL             = 5 * time.Minute
+	maxQuotaCacheEntries = 256
+)
 
 // QuotaItem 是一项配额的用量。
 type QuotaItem struct {
@@ -60,30 +65,125 @@ type AccountQuota struct {
 	FetchedAt time.Time   `json:"fetchedAt"`
 }
 
-// quotaCache 是进程内的配额缓存。
+type quotaFlight struct {
+	done      chan struct{}
+	val       AccountQuota
+	cacheable bool
+}
+
+// quotaCache 是带并发归并（singleflight）、容量上限与过期清理的进程内配额缓存。
 type quotaCache struct {
-	mu      sync.Mutex
-	entries map[string]*AccountQuota
+	mu       sync.Mutex
+	entries  map[string]*AccountQuota
+	inflight map[string]*quotaFlight
+	maxKeys  int
 }
 
 func newQuotaCache() *quotaCache {
-	return &quotaCache{entries: make(map[string]*AccountQuota)}
+	return &quotaCache{
+		entries:  make(map[string]*AccountQuota),
+		inflight: make(map[string]*quotaFlight),
+		maxKeys:  maxQuotaCacheEntries,
+	}
 }
 
 func (c *quotaCache) get(key string) (*AccountQuota, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	entry, ok := c.entries[key]
-	if !ok || time.Since(entry.FetchedAt) > quotaTTL {
+	if !ok {
+		return nil, false
+	}
+	if time.Since(entry.FetchedAt) > quotaTTL {
+		delete(c.entries, key)
 		return nil, false
 	}
 	return entry, true
 }
 
+func (c *quotaCache) invalidate(accountID string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	prefix := accountID + "|"
+	for k := range c.entries {
+		if strings.HasPrefix(k, prefix) {
+			delete(c.entries, k)
+		}
+	}
+}
+
 func (c *quotaCache) put(key string, q *AccountQuota) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.entries[key] = q
+	now := time.Now()
+	c.evictLocked(now, key)
+	cp := *q
+	c.entries[key] = &cp
+}
+
+func (c *quotaCache) evictLocked(now time.Time, incomingKey string) {
+	for k, e := range c.entries {
+		if now.Sub(e.FetchedAt) > quotaTTL {
+			delete(c.entries, k)
+		}
+	}
+	if _, exists := c.entries[incomingKey]; exists || c.maxKeys <= 0 || len(c.entries) < c.maxKeys {
+		return
+	}
+	var (
+		oldestKey  string
+		oldestTime time.Time
+		first      = true
+	)
+	for k, e := range c.entries {
+		if first || e.FetchedAt.Before(oldestTime) {
+			oldestKey = k
+			oldestTime = e.FetchedAt
+			first = false
+		}
+	}
+	if !first {
+		delete(c.entries, oldestKey)
+	}
+}
+
+func (c *quotaCache) do(ctx context.Context, key string, refresh bool, fn func() (AccountQuota, bool)) (AccountQuota, bool) {
+	c.mu.Lock()
+	if !refresh {
+		if entry, ok := c.entries[key]; ok {
+			if time.Since(entry.FetchedAt) <= quotaTTL {
+				cp := *entry
+				c.mu.Unlock()
+				return cp, true
+			}
+			delete(c.entries, key)
+		}
+	}
+	if flight, ok := c.inflight[key]; ok {
+		c.mu.Unlock()
+		select {
+		case <-flight.done:
+			return flight.val, flight.cacheable
+		case <-ctx.Done():
+			return AccountQuota{Error: ctx.Err().Error()}, false
+		}
+	}
+	flight := &quotaFlight{done: make(chan struct{})}
+	c.inflight[key] = flight
+	c.mu.Unlock()
+
+	val, cacheable := fn()
+	if cacheable && val.Error == "" {
+		c.put(key, &val)
+	}
+
+	c.mu.Lock()
+	flight.val = val
+	flight.cacheable = cacheable
+	delete(c.inflight, key)
+	close(flight.done)
+	c.mu.Unlock()
+	return val, cacheable
 }
 
 // quotaSpecs 是要查询的配额项。
@@ -101,6 +201,17 @@ var quotaSpecs = []struct {
 	{"memory", ociclient.LimitServiceCompute, ociclient.LimitARMMemory, i18n.M("api.quota.arm_mem"), ociclient.ScopeRegion},
 	{"micro", ociclient.LimitServiceCompute, ociclient.LimitE2MicroVMs, i18n.M("api.quota.micro"), ociclient.ScopeAD},
 	{"block", ociclient.LimitServiceBlockStorage, ociclient.LimitStorageGB, i18n.M("api.quota.block"), ociclient.ScopeRegion},
+}
+
+// allowedComputeAgentMetrics 是 oci_computeagent 命名空间允许查询的指标白名单，
+// 防止任意字符串拼入 MQL，同时配合去重将单次并发扇出严格限制在 6 个以内。
+var allowedComputeAgentMetrics = map[string]bool{
+	ociclient.MetricCPUUtilization:    true,
+	ociclient.MetricMemoryUtilization: true,
+	ociclient.MetricNetworkBytesIn:    true,
+	ociclient.MetricNetworkBytesOut:   true,
+	ociclient.MetricDiskBytesRead:     true,
+	ociclient.MetricDiskBytesWritten:  true,
 }
 
 func (s *Server) handleQuota(w http.ResponseWriter, r *http.Request) {
@@ -132,9 +243,14 @@ func (s *Server) handleQuota(w http.ResponseWriter, r *http.Request) {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-			results[idx] = s.accountQuota(ctx, &accounts[idx], refresh)
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				results[idx] = AccountQuota{AccountID: accounts[idx].ID, Error: ctx.Err().Error()}
+				return
+			}
+			results[idx], _ = s.accountQuotaWithStatus(ctx, &accounts[idx], refresh)
 		}(i)
 	}
 	wg.Wait()
@@ -144,55 +260,90 @@ func (s *Server) handleQuota(w http.ResponseWriter, r *http.Request) {
 
 // accountQuota 取回单个账号的配额，优先走缓存。
 func (s *Server) accountQuota(ctx context.Context, acc *store.Account, refresh bool) AccountQuota {
+	q, _ := s.accountQuotaWithStatus(ctx, acc, refresh)
+	return q
+}
+
+func (s *Server) accountQuotaWithStatus(ctx context.Context, acc *store.Account, refresh bool) (AccountQuota, bool) {
 	region := acc.HomeRegion
 	if region == "" {
 		region = acc.DefaultRegion
 	}
-	key := acc.ID + "|" + region
-
-	if !refresh {
-		if cached, ok := s.quotas.get(key); ok {
-			return *cached
-		}
-	}
-
-	result := AccountQuota{AccountID: acc.ID, Region: region, FetchedAt: time.Now()}
 	if !acc.Enabled {
-		result.Error = i18n.M("api.quota.disabled")
-		return result
+		return AccountQuota{
+			AccountID: acc.ID,
+			Region:    region,
+			FetchedAt: time.Now(),
+			Error:     i18n.M("api.quota.disabled"),
+		}, false
 	}
 
-	client, err := s.conns.For(ctx, acc)
-	if err != nil {
-		result.Error = err.Error()
-		return result
-	}
+	key := acc.ID + "|" + region
+	q, cacheable := s.quotas.do(ctx, key, refresh, func() (AccountQuota, bool) {
+		fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
 
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
+		result := AccountQuota{AccountID: acc.ID, Region: region, FetchedAt: time.Now()}
+		client, err := s.conns.For(fetchCtx, acc)
+		if err != nil {
+			result.Error = err.Error()
+			return result, false
+		}
 
-	// 各项配额之间没有依赖，并发查完再汇总。
-	items := make([]QuotaItem, len(quotaSpecs))
-	var wg sync.WaitGroup
-	for i, spec := range quotaSpecs {
-		wg.Add(1)
-		go func(idx int, key, service, limit, label string, scope ociclient.LimitScope) {
-			defer wg.Done()
-			item := fetchQuotaItem(ctx, client, region, acc.CompartmentOCID,
-				service, limit, label, scope)
-			item.Key = key
-			items[idx] = item
-		}(i, spec.key, spec.service, spec.limit, spec.label, spec.scope)
-	}
-	wg.Wait()
+		items := make([]QuotaItem, len(quotaSpecs))
+		var (
+			uncacheable atomic.Bool
+			wg          sync.WaitGroup
+		)
+		for i, spec := range quotaSpecs {
+			wg.Add(1)
+			go func(idx int, key, service, limit, label string, scope ociclient.LimitScope) {
+				defer wg.Done()
+				item, okCache := fetchQuotaItemWithStatus(fetchCtx, client, region, acc.CompartmentOCID,
+					service, limit, label, scope)
+				if !okCache {
+					uncacheable.Store(true)
+				}
+				item.Key = key
+				items[idx] = item
+			}(i, spec.key, spec.service, spec.limit, spec.label, spec.scope)
+		}
+		wg.Wait()
 
-	result.Items = items
-	s.quotas.put(key, &result)
-	return result
+		result.Items = items
+		return result, !uncacheable.Load()
+	})
+	q.AccountID = acc.ID
+	q.Region = region
+	return q, cacheable
 }
 
 // handleInstanceMetrics 返回实例的监控数据。
 func (s *Server) handleInstanceMetrics(w http.ResponseWriter, r *http.Request) {
+	rawMetrics := splitCSV(r.URL.Query().Get("metrics"))
+	var metrics []string
+	if len(rawMetrics) == 0 {
+		metrics = []string{
+			ociclient.MetricCPUUtilization,
+			ociclient.MetricMemoryUtilization,
+			ociclient.MetricNetworkBytesIn,
+			ociclient.MetricNetworkBytesOut,
+		}
+	} else {
+		seen := make(map[string]bool, len(allowedComputeAgentMetrics))
+		metrics = make([]string, 0, len(allowedComputeAgentMetrics))
+		for _, m := range rawMetrics {
+			if !allowedComputeAgentMetrics[m] {
+				writeError(w, http.StatusBadRequest, "invalid_metric", i18n.M("api.bad_body", m))
+				return
+			}
+			if !seen[m] {
+				seen[m] = true
+				metrics = append(metrics, m)
+			}
+		}
+	}
+
 	inst, err := s.st.GetInstance(r.Context(), r.PathValue("id"))
 	if err != nil {
 		writeStoreError(w, err)
@@ -213,16 +364,6 @@ func (s *Server) handleInstanceMetrics(w http.ResponseWriter, r *http.Request) {
 	start := end.Add(-span)
 	resolution := ociclient.ResolutionFor(span)
 
-	metrics := splitCSV(r.URL.Query().Get("metrics"))
-	if len(metrics) == 0 {
-		metrics = []string{
-			ociclient.MetricCPUUtilization,
-			ociclient.MetricMemoryUtilization,
-			ociclient.MetricNetworkBytesIn,
-			ociclient.MetricNetworkBytesOut,
-		}
-	}
-
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
 
@@ -235,12 +376,22 @@ func (s *Server) handleInstanceMetrics(w http.ResponseWriter, r *http.Request) {
 
 	out := make([]seriesOut, len(metrics))
 	var wg sync.WaitGroup
+	sem := make(chan struct{}, 4)
 	for i, metric := range metrics {
 		wg.Add(1)
 		go func(idx int, metric string) {
 			defer wg.Done()
 			agg := ociclient.DefaultAggregationFor(metric)
 			entry := seriesOut{Metric: metric, Aggregation: agg}
+
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				entry.Error = shortOCIError(ctx.Err())
+				out[idx] = entry
+				return
+			}
 
 			series, err := client.SummarizeMetrics(ctx, ociclient.MetricQuery{
 				CompartmentID: orText(acc.CompartmentOCID, acc.TenancyOCID),
@@ -274,23 +425,26 @@ func (s *Server) handleInstanceMetrics(w http.ResponseWriter, r *http.Request) {
 }
 
 // fetchQuotaItem 查一项配额的上限与已用量。
-//
-// 先用 ListLimitValues 拿上限：它对两种作用域都有效，且顺带给出 AD 列表。
-// 再用 GetResourceAvailability 拿用量——这一步 AD 作用域的限额必须逐个 AD
-// 查再求和，不带 AD 会被拒；REGION 作用域反过来，带了 AD 才会被拒。
 func fetchQuotaItem(ctx context.Context, client *ociclient.Client,
 	region, compartmentID, service, limit, label string, scope ociclient.LimitScope) QuotaItem {
+	item, _ := fetchQuotaItemWithStatus(ctx, client, region, compartmentID, service, limit, label, scope)
+	return item
+}
+
+// fetchQuotaItemWithStatus 查一项配额并返回该结果是否适合写入缓存（遇 429/超时/网络故障时返回 cacheable=false）。
+func fetchQuotaItemWithStatus(ctx context.Context, client *ociclient.Client,
+	region, compartmentID, service, limit, label string, scope ociclient.LimitScope) (QuotaItem, bool) {
 
 	item := QuotaItem{Name: limit, Label: label}
 
 	values, err := client.ListLimitValues(ctx, region, compartmentID, service, limit)
 	if err != nil {
 		item.Error = shortOCIError(err)
-		return item
+		return item, !isUncacheableOCIError(err)
 	}
 	if len(values) == 0 {
 		item.Error = i18n.M("api.quota.no_limit")
-		return item
+		return item, true
 	}
 
 	// AD 作用域的限额是每个 AD 各一份配额，总量要相加；
@@ -312,15 +466,16 @@ func fetchQuotaItem(ctx context.Context, client *ociclient.Client,
 		domains = []string{""}
 	} else if len(domains) == 0 {
 		item.Error = i18n.M("api.quota.no_ad")
-		return item
+		return item, true
 	}
 
 	var (
-		mu       sync.Mutex
-		usedSum  int64
-		usedOK   bool
-		firstErr string
-		wg       sync.WaitGroup
+		mu          sync.Mutex
+		usedSum     int64
+		usedOK      bool
+		firstErr    string
+		uncacheable bool
+		wg          sync.WaitGroup
 	)
 	for _, ad := range domains {
 		wg.Add(1)
@@ -333,6 +488,9 @@ func fetchQuotaItem(ctx context.Context, client *ociclient.Client,
 				if firstErr == "" {
 					firstErr = shortOCIError(err)
 				}
+				if isUncacheableOCIError(err) {
+					uncacheable = true
+				}
 				return
 			}
 			if avail != nil && avail.Used != nil {
@@ -343,13 +501,16 @@ func fetchQuotaItem(ctx context.Context, client *ociclient.Client,
 	}
 	wg.Wait()
 
-	if usedOK {
+	if usedOK && firstErr == "" {
 		item.Used = usedSum
+	} else if usedOK {
+		item.Used = usedSum
+		item.Error = i18n.M("api.quota.usage_failed", firstErr)
 	} else if firstErr != "" {
 		// 上限是可信的，用量不是——把原因留下，但不要因此把整项标成未知。
 		item.Error = i18n.M("api.quota.usage_failed", firstErr)
 	}
-	return item
+	return item, !uncacheable
 }
 
 func shortOCIError(err error) string {
