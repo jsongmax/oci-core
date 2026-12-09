@@ -1,0 +1,1 @@
+import{t as n}from"./index-jUYOAeJc.js";function s(t){return n.enums.audit[t]??(t.startsWith("instance_bulk_")?n.enums.auditBulk:t)}const i=new Set(["account_check_auto"]),e=t=>i.has(t);function c(t){return/^ocid1\./.test(t)?"ocid1…"+t.slice(-6):t}export{s as a,c as b,e as i};
