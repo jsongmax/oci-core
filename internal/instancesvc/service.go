@@ -39,9 +39,18 @@ type Service struct {
 	lastSync time.Time
 	statusMu sync.RWMutex
 
-	// watching 记录正在被轮询的实例，避免对同一台机器重复起协程。
-	watchMu  sync.Mutex
-	watching map[string]struct{}
+	// watching 记录正在被轮询的实例，避免对同一台机器重复起协程；
+	// watchingVnics 记录正在等待落定的网卡挂载关系，避免重复轮询；
+	// watchWG 追踪全部后台轮询协程，供 Wait 优雅等待排空。
+	watchMu       sync.Mutex
+	watching      map[string]struct{}
+	watchingVnics map[string]struct{}
+	watchWG       sync.WaitGroup
+
+	// acctLocksMu 保护按账号维度的同步互斥闸，确保 SyncAll 与 SyncAccount
+	// （或并发的多次 SyncAccount）绝不会在同一账号上竞争 PruneStaleInstances。
+	acctLocksMu sync.Mutex
+	acctLocks   map[string]chan struct{}
 
 	// imageOS 缓存 imageId → 操作系统名。镜像创建后不可变，进程内缓存一次即可，
 	// 不必每轮同步都为每台机器多发一次 GetImage。
@@ -81,11 +90,33 @@ func (s *Service) notify(ctx context.Context, msg notify.Message) {
 // New 创建实例服务。
 func New(st *store.Store, conns *ociconn.Factory, bus *Bus) *Service {
 	return &Service{
-		st:       st,
-		conns:    conns,
-		bus:      bus,
-		watching: make(map[string]struct{}),
-		imageOS:  make(map[string]string),
+		st:            st,
+		conns:         conns,
+		bus:           bus,
+		watching:      make(map[string]struct{}),
+		watchingVnics: make(map[string]struct{}),
+		acctLocks:     make(map[string]chan struct{}),
+		imageOS:       make(map[string]string),
+	}
+}
+
+// Wait 等待所有在途的实例生命周期轮询与网卡状态轮询协程结束。
+func (s *Service) Wait() { s.watchWG.Wait() }
+
+func (s *Service) acquireAccount(ctx context.Context, accountID string) (func(), error) {
+	s.acctLocksMu.Lock()
+	ch, ok := s.acctLocks[accountID]
+	if !ok {
+		ch = make(chan struct{}, 1)
+		s.acctLocks[accountID] = ch
+	}
+	s.acctLocksMu.Unlock()
+
+	select {
+	case ch <- struct{}{}:
+		return func() { <-ch }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
 	}
 }
 
@@ -244,27 +275,65 @@ func (s *Service) SyncAll(ctx context.Context) (*SyncReport, error) {
 }
 
 // SyncAccount 只刷新单个账号，用于账号详情页的手动同步。
+// 在持有账号级互斥锁的前提下，对已订阅区域做有界并发拉取，避免多区域账号串行叠加超时。
 func (s *Service) SyncAccount(ctx context.Context, accountID string) (*SyncReport, error) {
+	unlock, err := s.acquireAccount(ctx, accountID)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+
 	acc, err := s.st.GetAccount(ctx, accountID)
 	if err != nil {
 		return nil, err
 	}
-	report := &SyncReport{StartedAt: time.Now(), Accounts: 1}
-
-	for _, region := range acc.EffectiveRegions() {
-		report.Regions++
-		regionCtx, cancel := context.WithTimeout(ctx, syncTimeout)
-		count, terminated, pruned, err := s.syncAccountRegion(regionCtx, acc, region)
-		cancel()
-		if err != nil {
-			report.Errors = append(report.Errors, toRegionError(acc, region, err))
-			continue
-		}
-		report.Instances += count
-		report.Terminated += terminated
-		report.Pruned += pruned
+	regions := acc.EffectiveRegions()
+	report := &SyncReport{
+		StartedAt: time.Now(),
+		Accounts:  1,
+		Regions:   len(regions),
 	}
 
+	var (
+		mu sync.Mutex
+		wg sync.WaitGroup
+	)
+	sem := make(chan struct{}, syncConcurrency)
+
+	for _, region := range regions {
+		wg.Add(1)
+		go func(region string) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				mu.Lock()
+				report.Errors = append(report.Errors, toRegionError(acc, region, ctx.Err()))
+				mu.Unlock()
+				return
+			}
+
+			regionCtx, cancel := context.WithTimeout(ctx, syncTimeout)
+			count, terminated, pruned, err := s.syncAccountRegionLocked(regionCtx, acc, region)
+			cancel()
+
+			mu.Lock()
+			defer mu.Unlock()
+			if err != nil {
+				report.Errors = append(report.Errors, toRegionError(acc, region, err))
+				return
+			}
+			report.Instances += count
+			report.Terminated += terminated
+			report.Pruned += pruned
+		}(region)
+	}
+	wg.Wait()
+
+	sort.Slice(report.Errors, func(i, j int) bool {
+		return report.Errors[i].Region < report.Errors[j].Region
+	})
 	s.markFailedAccounts(ctx, report.Errors)
 	report.Duration = time.Since(report.StartedAt)
 	report.DurationMs = report.Duration.Milliseconds()
@@ -275,6 +344,15 @@ func (s *Service) SyncAccount(ctx context.Context, accountID string) (*SyncRepor
 // syncAccountRegion 同步一个账号在一个区域内的全部实例。
 // syncAccountRegion 返回（未终止实例数, 已终止实例数, 清理掉的陈旧行数, 错误）。
 func (s *Service) syncAccountRegion(ctx context.Context, acc *store.Account, region string) (int, int, int64, error) {
+	unlock, err := s.acquireAccount(ctx, acc.ID)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	defer unlock()
+	return s.syncAccountRegionLocked(ctx, acc, region)
+}
+
+func (s *Service) syncAccountRegionLocked(ctx context.Context, acc *store.Account, region string) (int, int, int64, error) {
 	client, err := s.conns.For(ctx, acc)
 	if err != nil {
 		return 0, 0, 0, err
@@ -291,12 +369,25 @@ func (s *Service) syncAccountRegion(ctx context.Context, acc *store.Account, reg
 		return 0, 0, 0, err
 	}
 
+	// 预读本（账号 × 区域）已有的缓存行：当网卡或引导卷附属查询发生瞬时故障时，
+	// 保留上一轮已知的网络与引导卷字段，避免因旁路 429/5xx 把列表里的 IP 与盘容抹空。
+	existingRows, _ := s.st.ListInstances(ctx, store.InstanceFilter{
+		AccountIDs:        []string{acc.ID},
+		Regions:           []string{region},
+		IncludeTerminated: true,
+	})
+	prevByID := make(map[string]store.Instance, len(existingRows))
+	for _, ex := range existingRows {
+		prevByID[ex.ID] = ex
+	}
+
 	// 网络与存储信息按区域批量取一次，避免每台机器都单独查一遍。
-	netInfo := s.collectNetworkInfo(ctx, client, acc, region, instances)
-	bootInfo := s.collectBootVolumeInfo(ctx, client, acc, region, instances)
+	netInfo, netFailedAll, netFailedInst, secNetFailed := s.collectNetworkInfoWithStatus(ctx, client, acc, region, instances)
+	bootInfo, bootAttFailed, bootVolFailed := s.collectBootVolumeInfoWithStatus(ctx, client, acc, region, instances)
 	imageOS := s.collectImageOS(ctx, client, region, instances)
 
 	saved, terminated := 0, 0
+	upsertFailed := false
 	for _, inst := range instances {
 		row := store.Instance{
 			ID:                 inst.ID,
@@ -317,6 +408,7 @@ func (s *Service) syncAccountRegion(ctx context.Context, acc *store.Account, reg
 			row.MemoryGB = float64(inst.ShapeConfig.MemoryInGBs)
 			row.BaselineOcpu = inst.ShapeConfig.BaselineOcpuUtilization
 		}
+		prev, hasPrev := prevByID[inst.ID]
 		if n, ok := netInfo[inst.ID]; ok {
 			row.PublicIP = n.publicIP
 			row.PrivateIP = n.privateIP
@@ -325,14 +417,39 @@ func (s *Service) syncAccountRegion(ctx context.Context, acc *store.Account, reg
 			row.SecondaryIPv6 = n.secondaryIPv6
 			row.VnicID = n.vnicID
 			row.SubnetID = n.subnetID
+			if hasPrev {
+				if row.SecondaryIPv4 == "" && (netFailedInst[inst.ID] || secNetFailed) {
+					row.SecondaryIPv4 = prev.SecondaryIPv4
+				}
+				if row.SecondaryIPv6 == "" && netFailedInst[inst.ID] {
+					row.SecondaryIPv6 = prev.SecondaryIPv6
+				}
+			}
+		} else if hasPrev && (netFailedAll || netFailedInst[inst.ID]) {
+			row.PublicIP = prev.PublicIP
+			row.PrivateIP = prev.PrivateIP
+			row.IPv6 = prev.IPv6
+			row.SecondaryIPv4 = prev.SecondaryIPv4
+			row.SecondaryIPv6 = prev.SecondaryIPv6
+			row.VnicID = prev.VnicID
+			row.SubnetID = prev.SubnetID
 		}
 		if b, ok := bootInfo[inst.ID]; ok {
 			row.BootVolumeID = b.id
 			row.BootVolumeGB = b.sizeGB
 			row.BootVolumeVpus = b.vpus
+			if hasPrev && row.BootVolumeGB == 0 && bootVolFailed[inst.AvailabilityDomain] && prev.BootVolumeID == b.id {
+				row.BootVolumeGB = prev.BootVolumeGB
+				row.BootVolumeVpus = prev.BootVolumeVpus
+			}
+		} else if hasPrev && bootAttFailed[inst.AvailabilityDomain] {
+			row.BootVolumeID = prev.BootVolumeID
+			row.BootVolumeGB = prev.BootVolumeGB
+			row.BootVolumeVpus = prev.BootVolumeVpus
 		}
 
 		if err := s.st.UpsertInstance(ctx, row); err != nil {
+			upsertFailed = true
 			slog.Warn("写入实例缓存失败", "instance", inst.ID, "err", err)
 			continue
 		}
@@ -345,9 +462,12 @@ func (s *Service) syncAccountRegion(ctx context.Context, acc *store.Account, reg
 		saved++
 	}
 
-	pruned, err := s.st.PruneStaleInstances(ctx, acc.ID, region, startedAt)
-	if err != nil {
-		slog.Warn("清理实例缓存失败", "account", acc.ID, "region", region, "err", err)
+	var pruned int64
+	if !upsertFailed {
+		pruned, err = s.st.PruneStaleInstances(ctx, acc.ID, region, startedAt)
+		if err != nil {
+			slog.Warn("清理实例缓存失败", "account", acc.ID, "region", region, "err", err)
+		}
 	}
 	return saved, terminated, pruned, nil
 }
@@ -365,22 +485,27 @@ type netDetail struct {
 }
 
 // collectNetworkInfo 取回每台实例全部网卡上的 IP。
-//
-// 公网 IP 是实例列表里最关键的一列（用户要拿它 SSH），所以必须在同步时就取到。
-// IPv6 随 GetVnic 的 ipv6Addresses 一起返回，不额外发请求。
-// 附属网卡只有多网卡的实例才有，绝大多数实例仍是每台一次 GetVnic。
 func (s *Service) collectNetworkInfo(ctx context.Context, client *ociclient.Client,
 	acc *store.Account, region string, instances []ociclient.Instance) map[string]netDetail {
+	out, _, _, _ := s.collectNetworkInfoWithStatus(ctx, client, acc, region, instances)
+	return out
+}
 
-	out := make(map[string]netDetail, len(instances))
+// collectNetworkInfoWithStatus 取回每台实例全部网卡上的 IP，并返回各级查询是否发生过瞬时失败。
+func (s *Service) collectNetworkInfoWithStatus(ctx context.Context, client *ociclient.Client,
+	acc *store.Account, region string, instances []ociclient.Instance) (
+	out map[string]netDetail, failedAll bool, failedByInst map[string]bool, secFailed bool) {
+
+	out = make(map[string]netDetail, len(instances))
+	failedByInst = make(map[string]bool)
 	if len(instances) == 0 {
-		return out
+		return out, false, failedByInst, false
 	}
 
 	attachments, err := client.ListVnicAttachments(ctx, region, acc.CompartmentOCID, "")
 	if err != nil {
 		slog.Warn("读取网卡关联失败", "account", acc.Alias, "region", region, "err", err)
-		return out
+		return out, true, failedByInst, true
 	}
 
 	byInstance := make(map[string][]ociclient.VnicAttachment, len(instances))
@@ -399,6 +524,7 @@ func (s *Service) collectNetworkInfo(ctx context.Context, client *ociclient.Clie
 			}
 		}
 	} else {
+		secFailed = true
 		slog.Debug("读取预留公网 IP 失败", "account", acc.Alias, "region", region, "err", err)
 	}
 
@@ -425,14 +551,25 @@ func (s *Service) collectNetworkInfo(ctx context.Context, client *ociclient.Clie
 		wg.Add(1)
 		go func(instanceID string, atts []ociclient.VnicAttachment) {
 			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				mu.Lock()
+				failedByInst[instanceID] = true
+				mu.Unlock()
+				return
+			}
 
-			primary, secondary := splitVnics(ctx, client, region, atts)
+			primary, secondary, hadErr := splitVnicsWithStatus(ctx, client, region, atts)
+			mu.Lock()
+			defer mu.Unlock()
+			if hadErr {
+				failedByInst[instanceID] = true
+			}
 			if primary == nil {
 				return
 			}
-			mu.Lock()
 			vnicSets[instanceID] = instVnicSet{primary: primary, secondary: secondary}
 			if primary.PublicIP != "" {
 				vnicPrimaryPublicIPs[primary.PublicIP] = true
@@ -444,7 +581,6 @@ func (s *Service) collectNetworkInfo(ctx context.Context, client *ociclient.Clie
 				}
 				vnicToInstance[v.ID] = instanceID
 			}
-			mu.Unlock()
 		}(instanceID, atts)
 	}
 	wg.Wait()
@@ -459,10 +595,23 @@ func (s *Service) collectNetworkInfo(ctx context.Context, client *ociclient.Clie
 			lookupWG.Add(1)
 			go func(privID, ip string) {
 				defer lookupWG.Done()
-				sem <- struct{}{}
-				defer func() { <-sem }()
+				select {
+				case sem <- struct{}{}:
+					defer func() { <-sem }()
+				case <-ctx.Done():
+					mu.Lock()
+					secFailed = true
+					mu.Unlock()
+					return
+				}
 				priv, err := client.GetPrivateIP(ctx, region, privID)
-				if err != nil || priv == nil || priv.IsPrimary || priv.VnicID == "" {
+				if err != nil {
+					mu.Lock()
+					secFailed = true
+					mu.Unlock()
+					return
+				}
+				if priv == nil || priv.IsPrimary || priv.VnicID == "" {
 					return
 				}
 				instanceID, ok := vnicToInstance[priv.VnicID]
@@ -492,7 +641,7 @@ func (s *Service) collectNetworkInfo(ctx context.Context, client *ociclient.Clie
 		d.secondaryIPv4, d.secondaryIPv6 = secondaryIPs(set.primary.PublicIP, set.secondary, extraV4)
 		out[instanceID] = d
 	}
-	return out
+	return out, false, failedByInst, secFailed
 }
 
 // publicIPPrivateID 返回保留公网 IP 当前绑定的私网 IP OCID。
@@ -574,21 +723,29 @@ func secondaryIPs(primaryPublicIP string, vnics []ociclient.Vnic, extraV4 []stri
 // 读不到 isPrimary 时（理论上不会）退回第一张能读到的网卡。
 func splitVnics(ctx context.Context, client *ociclient.Client, region string,
 	atts []ociclient.VnicAttachment) (*ociclient.Vnic, []ociclient.Vnic) {
+	primary, secondary, _ := splitVnicsWithStatus(ctx, client, region, atts)
+	return primary, secondary
+}
+
+func splitVnicsWithStatus(ctx context.Context, client *ociclient.Client, region string,
+	atts []ociclient.VnicAttachment) (*ociclient.Vnic, []ociclient.Vnic, bool) {
 
 	var all []ociclient.Vnic
+	var hadErr bool
 	for _, att := range atts {
 		if att.LifecycleState != "ATTACHED" || att.VnicID == "" {
 			continue
 		}
 		vnic, err := client.GetVnic(ctx, region, att.VnicID)
 		if err != nil {
+			hadErr = true
 			slog.Debug("读取网卡失败", "vnic", att.VnicID, "err", err)
 			continue
 		}
 		all = append(all, *vnic)
 	}
 	if len(all) == 0 {
-		return nil, nil
+		return nil, nil, hadErr
 	}
 	idx := 0
 	for i, v := range all {
@@ -599,7 +756,7 @@ func splitVnics(ctx context.Context, client *ociclient.Client, region string,
 	}
 	primary := all[idx]
 	secondary := append(all[:idx:idx], all[idx+1:]...)
-	return &primary, secondary
+	return &primary, secondary, hadErr
 }
 
 type bootDetail struct {
@@ -654,10 +811,20 @@ func (s *Service) ImageOS(ctx context.Context, client *ociclient.Client, region,
 // collectBootVolumeInfo 取回每台实例的引导卷信息。
 func (s *Service) collectBootVolumeInfo(ctx context.Context, client *ociclient.Client,
 	acc *store.Account, region string, instances []ociclient.Instance) map[string]bootDetail {
+	out, _, _ := s.collectBootVolumeInfoWithStatus(ctx, client, acc, region, instances)
+	return out
+}
 
-	out := make(map[string]bootDetail, len(instances))
+// collectBootVolumeInfoWithStatus 取回每台实例的引导卷信息，并按可用域汇报挂载/卷列表查询是否失败。
+func (s *Service) collectBootVolumeInfoWithStatus(ctx context.Context, client *ociclient.Client,
+	acc *store.Account, region string, instances []ociclient.Instance) (
+	out map[string]bootDetail, attFailed map[string]bool, volFailed map[string]bool) {
+
+	out = make(map[string]bootDetail, len(instances))
+	attFailed = make(map[string]bool)
+	volFailed = make(map[string]bool)
 	if len(instances) == 0 {
-		return out
+		return out, attFailed, volFailed
 	}
 
 	// 引导卷相关接口都按可用域查询，先收集本区域实际用到的可用域。
@@ -674,6 +841,7 @@ func (s *Service) collectBootVolumeInfo(ctx context.Context, client *ociclient.C
 	for ad := range ads {
 		vols, err := client.ListBootVolumes(ctx, region, acc.CompartmentOCID, ad)
 		if err != nil {
+			volFailed[ad] = true
 			slog.Debug("读取引导卷失败", "region", region, "ad", ad, "err", err)
 		} else {
 			for _, v := range vols {
@@ -683,6 +851,7 @@ func (s *Service) collectBootVolumeInfo(ctx context.Context, client *ociclient.C
 
 		atts, err := client.ListBootVolumeAttachments(ctx, region, acc.CompartmentOCID, ad, "")
 		if err != nil {
+			attFailed[ad] = true
 			slog.Debug("读取引导卷挂载失败", "region", region, "ad", ad, "err", err)
 			continue
 		}
@@ -700,7 +869,7 @@ func (s *Service) collectBootVolumeInfo(ctx context.Context, client *ociclient.C
 			out[instanceID] = bootDetail{id: volumeID}
 		}
 	}
-	return out
+	return out, attFailed, volFailed
 }
 
 // markFailedAccounts 把凭据类失败写回账号状态。
@@ -720,6 +889,10 @@ func (s *Service) markFailedAccounts(ctx context.Context, errs []RegionError) {
 			continue
 		}
 		seen[e.AccountID] = struct{}{}
+		prevStatus := ""
+		if prevAcc, err := s.st.GetAccount(ctx, e.AccountID); err == nil && prevAcc != nil {
+			prevStatus = prevAcc.Status
+		}
 		msg := e.OciCode + " " + e.Message
 		if err := s.st.SetAccountStatus(ctx, e.AccountID, store.StatusError, msg); err != nil {
 			slog.Warn("更新账号状态失败", "account", e.AccountID, "err", err)
@@ -729,16 +902,19 @@ func (s *Service) markFailedAccounts(ctx context.Context, errs []RegionError) {
 			Type: EventAccountStatus, AccountID: e.AccountID,
 			State: store.StatusError, Message: msg,
 		})
-		s.notify(ctx, notify.Message{
-			Event: notify.EventAccountAuthFail,
-			Title: i18n.M("inst.auth_fail_title", e.AccountAlias),
-			Body:  e.Advice,
-			Fields: map[string]string{
-				i18n.M("f.account"):    e.AccountAlias,
-				i18n.M("f.error_code"): e.OciCode,
-				i18n.M("f.detail"):     e.Message,
-			},
-		})
+		// 仅在账号首次从非异常态跃迁进入 StatusError 时推送告警，避免每 5 分钟同步都重发一遍。
+		if prevStatus != store.StatusError {
+			s.notify(ctx, notify.Message{
+				Event: notify.EventAccountAuthFail,
+				Title: i18n.M("inst.auth_fail_title", e.AccountAlias),
+				Body:  e.Advice,
+				Fields: map[string]string{
+					i18n.M("f.account"):    e.AccountAlias,
+					i18n.M("f.error_code"): e.OciCode,
+					i18n.M("f.detail"):     e.Message,
+				},
+			})
+		}
 	}
 }
 

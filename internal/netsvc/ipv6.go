@@ -3,6 +3,7 @@ package netsvc
 import (
 	"context"
 	"encoding/binary"
+	"net/http"
 	"net/netip"
 	"slices"
 	"strings"
@@ -182,6 +183,7 @@ func freeIPv6Subnet(vcnPrefixes []string, used []netip.Prefix) (string, error) {
 }
 
 // ensureIPv6Route 在子网的路由表里补一条 ::/0，指向 IPv4 默认路由用的同一个互联网网关。
+// 更新携带 GET 返回的 ETag（If-Match）；若遇到并发更新冲突（412），自动重读合并一次。
 func ensureIPv6Route(ctx context.Context, client *ociclient.Client, region string,
 	subnet *ociclient.Subnet, prep *IPv6Prep) {
 
@@ -189,51 +191,63 @@ func ensureIPv6Route(ctx context.Context, client *ociclient.Client, region strin
 		prep.Warnings = append(prep.Warnings, i18n.M("net.warn.no_route_table"))
 		return
 	}
-	rt, err := client.GetRouteTable(ctx, region, subnet.RouteTableID)
-	if err != nil {
-		prep.Warnings = append(prep.Warnings, i18n.M("net.warn.read_route_failed"))
-		return
-	}
 
-	gateway := ""
-	for _, r := range rt.RouteRules {
-		if r.Destination == "::/0" {
-			return // 已经有了，不管指向哪里都尊重现状。
-		}
-		if r.Destination == "0.0.0.0/0" && strings.HasPrefix(r.NetworkEntityID, "ocid1.internetgateway.") {
-			gateway = r.NetworkEntityID
-		}
-	}
-	if gateway == "" {
-		prep.Warnings = append(prep.Warnings, i18n.M("net.warn.no_igw_route"))
-		return
-	}
-
-	// 路由表是整体替换。LOCAL 规则由 Oracle 自己维护，回写它们的后果
-	// 没有文档保证，宁可不动，让用户在控制台手动加。
-	rules := make([]ociclient.RouteRule, 0, len(rt.RouteRules)+1)
-	for _, r := range rt.RouteRules {
-		if strings.EqualFold(r.RouteType, "LOCAL") {
-			prep.Warnings = append(prep.Warnings, i18n.M("net.warn.managed_rules"))
+	for attempt := 0; attempt < 2; attempt++ {
+		rt, err := client.GetRouteTable(ctx, region, subnet.RouteTableID)
+		if err != nil {
+			prep.Warnings = append(prep.Warnings, i18n.M("net.warn.read_route_failed"))
 			return
 		}
-		r.RouteType = "" // 与以前的写法保持一致：只回写目的地与目标。
-		rules = append(rules, r)
-	}
-	rules = append(rules, ociclient.RouteRule{
-		Destination:     "::/0",
-		DestinationType: "CIDR_BLOCK",
-		NetworkEntityID: gateway,
-		Description:     i18n.T(i18n.FromContext(ctx), "net.desc.v6_route"),
-	})
-	if _, err := client.UpdateRouteTable(ctx, region, rt.ID, rules); err != nil {
-		prep.Warnings = append(prep.Warnings, i18n.M("net.warn.add_route_failed"))
+
+		gateway := ""
+		for _, r := range rt.RouteRules {
+			if r.Destination == "::/0" {
+				return // 已经有了，不管指向哪里都尊重现状。
+			}
+			if r.Destination == "0.0.0.0/0" && strings.HasPrefix(r.NetworkEntityID, "ocid1.internetgateway.") {
+				gateway = r.NetworkEntityID
+			}
+		}
+		if gateway == "" {
+			prep.Warnings = append(prep.Warnings, i18n.M("net.warn.no_igw_route"))
+			return
+		}
+
+		// 路由表是整体替换。LOCAL 规则由 Oracle 自己维护，回写它们的后果
+		// 没有文档保证，宁可不动，让用户在控制台手动加。
+		rules := make([]ociclient.RouteRule, 0, len(rt.RouteRules)+1)
+		for _, r := range rt.RouteRules {
+			if strings.EqualFold(r.RouteType, "LOCAL") {
+				prep.Warnings = append(prep.Warnings, i18n.M("net.warn.managed_rules"))
+				return
+			}
+			r.RouteType = "" // 与以前的写法保持一致：只回写目的地与目标。
+			rules = append(rules, r)
+		}
+		rules = append(rules, ociclient.RouteRule{
+			Destination:     "::/0",
+			DestinationType: "CIDR_BLOCK",
+			NetworkEntityID: gateway,
+			Description:     i18n.T(i18n.FromContext(ctx), "net.desc.v6_route"),
+		})
+		_, err = client.UpdateRouteTableWithMatch(ctx, region, rt.ID, ociclient.UpdateRouteTableRequest{
+			RouteRules: rules,
+			IfMatch:    rt.ETag,
+		})
+		if err != nil {
+			if attempt == 0 && isPreconditionFailed(err) {
+				continue
+			}
+			prep.Warnings = append(prep.Warnings, i18n.M("net.warn.add_route_failed"))
+			return
+		}
+		prep.Steps = append(prep.Steps, i18n.M("net.step.v6_route"))
 		return
 	}
-	prep.Steps = append(prep.Steps, i18n.M("net.step.v6_route"))
 }
 
 // ensureIPv6Egress 在放行全部 IPv4 出站的那个安全列表里，补一条 ::/0 全放行。
+// 更新携带 GET 返回的 ETag（If-Match）；若遇到并发更新冲突（412），自动重读合并一次。
 func ensureIPv6Egress(ctx context.Context, client *ociclient.Client, region string,
 	subnet *ociclient.Subnet, prep *IPv6Prep) {
 
@@ -242,38 +256,56 @@ func ensureIPv6Egress(ctx context.Context, client *ociclient.Client, region stri
 		return
 	}
 
-	var target *ociclient.SecurityList
-	for _, id := range subnet.SecurityListIDs {
-		list, err := client.GetSecurityList(ctx, region, id)
-		if err != nil {
-			prep.Warnings = append(prep.Warnings, i18n.M("net.warn.read_seclist"))
+	for attempt := 0; attempt < 2; attempt++ {
+		var target *ociclient.SecurityList
+		for _, id := range subnet.SecurityListIDs {
+			list, err := client.GetSecurityList(ctx, region, id)
+			if err != nil {
+				prep.Warnings = append(prep.Warnings, i18n.M("net.warn.read_seclist"))
+				return
+			}
+			for _, rule := range list.EgressSecurityRules {
+				if rule.Destination == "::/0" {
+					return // 已经配过 IPv6 出站，不管放行了什么都尊重现状。
+				}
+				if target == nil && rule.Destination == "0.0.0.0/0" && strings.EqualFold(rule.Protocol, "all") {
+					target = list
+				}
+			}
+		}
+		if target == nil {
+			prep.Warnings = append(prep.Warnings, i18n.M("net.warn.egress_tightened"))
 			return
 		}
-		for _, rule := range list.EgressSecurityRules {
-			if rule.Destination == "::/0" {
-				return // 已经配过 IPv6 出站，不管放行了什么都尊重现状。
-			}
-			if target == nil && rule.Destination == "0.0.0.0/0" && strings.EqualFold(rule.Protocol, "all") {
-				target = list
-			}
-		}
-	}
-	if target == nil {
-		prep.Warnings = append(prep.Warnings, i18n.M("net.warn.egress_tightened"))
-		return
-	}
 
-	egress := append(slices.Clone(target.EgressSecurityRules), ociclient.EgressSecurityRule{
-		Protocol:        "all",
-		Destination:     "::/0",
-		DestinationType: "CIDR_BLOCK",
-		Description:     i18n.T(i18n.FromContext(ctx), "net.desc.v6_egress"),
-	})
-	if _, err := client.UpdateSecurityList(ctx, region, target.ID, target.IngressSecurityRules, egress); err != nil {
-		prep.Warnings = append(prep.Warnings, i18n.M("net.warn.add_egress_failed"))
+		egress := append(slices.Clone(target.EgressSecurityRules), ociclient.EgressSecurityRule{
+			Protocol:        "all",
+			Destination:     "::/0",
+			DestinationType: "CIDR_BLOCK",
+			Description:     i18n.T(i18n.FromContext(ctx), "net.desc.v6_egress"),
+		})
+		_, err := client.UpdateSecurityListWithMatch(ctx, region, target.ID, ociclient.UpdateSecurityListRequest{
+			IngressSecurityRules: target.IngressSecurityRules,
+			EgressSecurityRules:  egress,
+			IfMatch:              target.ETag,
+		})
+		if err != nil {
+			if attempt == 0 && isPreconditionFailed(err) {
+				continue
+			}
+			prep.Warnings = append(prep.Warnings, i18n.M("net.warn.add_egress_failed"))
+			return
+		}
+		prep.Steps = append(prep.Steps, i18n.M("net.step.v6_egress", target.DisplayName))
 		return
 	}
-	prep.Steps = append(prep.Steps, i18n.M("net.step.v6_egress", target.DisplayName))
+}
+
+func isPreconditionFailed(err error) bool {
+	if apiErr, ok := ociclient.AsAPIError(err); ok {
+		return apiErr.StatusCode == http.StatusPreconditionFailed || apiErr.Class == ociclient.ClassConflict
+	}
+	return false
 }
 
 // waitFor 轮询 check 直到它返回 true，上限 resourceWaitTimeout。

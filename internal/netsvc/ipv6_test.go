@@ -47,6 +47,7 @@ var (
 type fakeOCI struct {
 	mu            sync.Mutex
 	vcns          map[string]*ociclient.Vcn
+	igws          map[string]*ociclient.InternetGateway
 	subnets       map[string]*ociclient.Subnet
 	routeTables   map[string]*ociclient.RouteTable
 	lists         map[string]*ociclient.SecurityList
@@ -61,6 +62,7 @@ type fakeOCI struct {
 func newFake() *fakeOCI {
 	return &fakeOCI{
 		vcns:          map[string]*ociclient.Vcn{},
+		igws:          map[string]*ociclient.InternetGateway{},
 		subnets:       map[string]*ociclient.Subnet{},
 		routeTables:   map[string]*ociclient.RouteTable{},
 		lists:         map[string]*ociclient.SecurityList{},
@@ -128,6 +130,15 @@ func (f *fakeOCI) serve(w http.ResponseWriter, r *http.Request) {
 	}
 
 	switch {
+	case len(parts) == 1 && parts[0] == "vcns" && r.Method == http.MethodGet:
+		out := []ociclient.Vcn{}
+		for _, v := range f.vcns {
+			if v.CompartmentID == r.URL.Query().Get("compartmentId") {
+				out = append(out, *v)
+			}
+		}
+		writeJSON(w, 200, out)
+
 	case r.Method == http.MethodPost && path == "/vcns":
 		var req ociclient.CreateVcnRequest
 		raw, _ := json.Marshal(body)
@@ -187,8 +198,30 @@ func (f *fakeOCI) serve(w http.ResponseWriter, r *http.Request) {
 	case len(parts) == 4 && parts[0] == "subnets" && parts[3] == "addIpv6Cidr":
 		f.addSubnetPrefix(w, parts[1], body)
 
+	case parts[0] == "internetGateways" && len(parts) == 1 && r.Method == http.MethodGet:
+		out := []ociclient.InternetGateway{}
+		for _, g := range f.igws {
+			if g.CompartmentID == r.URL.Query().Get("compartmentId") &&
+				(r.URL.Query().Get("vcnId") == "" || g.VcnID == r.URL.Query().Get("vcnId")) {
+				out = append(out, *g)
+			}
+		}
+		writeJSON(w, 200, out)
+
 	case parts[0] == "internetGateways" && r.Method == http.MethodPost:
-		writeJSON(w, 200, map[string]any{"id": testIGW, "isEnabled": true, "lifecycleState": "AVAILABLE"})
+		var vcnID, displayName string
+		_ = json.Unmarshal(body["vcnId"], &vcnID)
+		_ = json.Unmarshal(body["displayName"], &displayName)
+		g := &ociclient.InternetGateway{
+			ID:             testIGW,
+			CompartmentID:  testCompartment,
+			VcnID:          vcnID,
+			DisplayName:    displayName,
+			IsEnabled:      true,
+			LifecycleState: "AVAILABLE",
+		}
+		f.igws[g.ID] = g
+		writeJSON(w, 200, g)
 
 	case len(parts) == 2 && parts[0] == "routeTables":
 		rt := f.routeTables[parts[1]]
@@ -545,5 +578,173 @@ func TestEnableIPv6OnExistingInstance(t *testing.T) {
 	}
 	if s.Ipv6CidrBlock == "" || res.Address == "" {
 		t.Errorf("应先开通子网再分配地址：prefix=%q addr=%q", s.Ipv6CidrBlock, res.Address)
+	}
+}
+
+func TestEnsureNetworkAdoptsHalfBuiltVcnAndIgwWithoutExhaustingQuota(t *testing.T) {
+	f := newFake()
+	// 模拟上一轮建网在建好 ocicore-vcn 与网关后中断（尚未配默认路由、尚未建子网）。
+	v := f.addVcn(autoVcnName, false)
+	f.igws[testIGW] = &ociclient.InternetGateway{
+		ID:             testIGW,
+		CompartmentID:  testCompartment,
+		VcnID:          v.ID,
+		DisplayName:    autoGatewayName,
+		IsEnabled:      true,
+		LifecycleState: "AVAILABLE",
+	}
+	f.writes = nil
+
+	res, err := EnsureNetwork(context.Background(), f.client(t), EnsureNetworkOptions{
+		Region:        testRegion,
+		CompartmentID: testCompartment,
+	})
+	if err != nil {
+		t.Fatalf("半成品网络恢复应成功: %v", err)
+	}
+	if res.VcnID != v.ID || res.SubnetID == "" {
+		t.Fatalf("应复用已有 ocicore-vcn (%s) 并补齐子网，实际 %+v", v.ID, res)
+	}
+	if len(f.vcns) != 1 || slices.Contains(f.writes, "POST /vcns") {
+		t.Errorf("绝不能重复调用 CreateVcn 消耗免费配额，writes=%v", f.writes)
+	}
+	if slices.Contains(f.writes, "POST /internetGateways") {
+		t.Errorf("已有可用互联网网关时不应重复创建，writes=%v", f.writes)
+	}
+	rt := f.routeTables[v.DefaultRouteTableID]
+	if !slices.ContainsFunc(rt.RouteRules, func(r ociclient.RouteRule) bool {
+		return r.Destination == "0.0.0.0/0" && r.NetworkEntityID == testIGW
+	}) {
+		t.Errorf("应为半成品 VCN 补上默认 0.0.0.0/0 路由，实际 %+v", rt.RouteRules)
+	}
+}
+
+type etagConflictFake struct {
+	mu           sync.Mutex
+	rtETag       string
+	slETag       string
+	rtPutMatches []string
+	slPutMatches []string
+	rtRules      []ociclient.RouteRule
+	slEgress     []ociclient.EgressSecurityRule
+}
+
+func (e *etagConflictFake) RoundTrip(r *http.Request) (*http.Response, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	rec := httptest.NewRecorder()
+	path := strings.TrimPrefix(r.URL.Path, "/20160918")
+	switch {
+	case r.Method == http.MethodGet && path == "/subnets/sub-1":
+		writeJSON(rec, http.StatusOK, ociclient.Subnet{
+			ID: "sub-1", CompartmentID: testCompartment, VcnID: "vcn-1",
+			Ipv6CidrBlock: "2603:c020:4015:8e00::/64", RouteTableID: "rt-1",
+			SecurityListIDs: []string{"sl-1"}, LifecycleState: "AVAILABLE",
+		})
+	case r.Method == http.MethodGet && path == "/routeTables/rt-1":
+		rec.Header().Set("ETag", e.rtETag)
+		writeJSON(rec, http.StatusOK, ociclient.RouteTable{
+			ID: "rt-1", VcnID: "vcn-1", RouteRules: e.rtRules,
+		})
+	case r.Method == http.MethodPut && path == "/routeTables/rt-1":
+		ifMatch := r.Header.Get("If-Match")
+		e.rtPutMatches = append(e.rtPutMatches, ifMatch)
+		if len(e.rtPutMatches) == 1 {
+			// 模拟并发修改：另一个客户端刚刚插入了一条自定义子网路由并推进了 ETag。
+			e.rtETag = "rt-v2"
+			e.rtRules = append(e.rtRules, ociclient.RouteRule{
+				Destination: "10.99.0.0/16", DestinationType: "CIDR_BLOCK",
+				NetworkEntityID: "ocid1.drg.oc1..drg1",
+			})
+			writeJSON(rec, http.StatusPreconditionFailed, map[string]string{
+				"code": "PreconditionFailed", "message": "ETag mismatch",
+			})
+		} else {
+			var body struct {
+				RouteRules []ociclient.RouteRule `json:"routeRules"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			e.rtRules = body.RouteRules
+			e.rtETag = "rt-v3"
+			rec.Header().Set("ETag", e.rtETag)
+			writeJSON(rec, http.StatusOK, ociclient.RouteTable{ID: "rt-1", RouteRules: e.rtRules})
+		}
+	case r.Method == http.MethodGet && path == "/securityLists/sl-1":
+		rec.Header().Set("ETag", e.slETag)
+		writeJSON(rec, http.StatusOK, ociclient.SecurityList{
+			ID: "sl-1", DisplayName: "Default", EgressSecurityRules: e.slEgress,
+		})
+	case r.Method == http.MethodPut && path == "/securityLists/sl-1":
+		ifMatch := r.Header.Get("If-Match")
+		e.slPutMatches = append(e.slPutMatches, ifMatch)
+		if len(e.slPutMatches) == 1 {
+			e.slETag = "sl-v2"
+			e.slEgress = append(e.slEgress, ociclient.EgressSecurityRule{
+				Protocol: "6", Destination: "10.88.0.0/16",
+			})
+			writeJSON(rec, http.StatusPreconditionFailed, map[string]string{
+				"code": "PreconditionFailed", "message": "ETag mismatch",
+			})
+		} else {
+			var body struct {
+				Egress []ociclient.EgressSecurityRule `json:"egressSecurityRules"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			e.slEgress = body.Egress
+			e.slETag = "sl-v3"
+			rec.Header().Set("ETag", e.slETag)
+			writeJSON(rec, http.StatusOK, ociclient.SecurityList{ID: "sl-1", EgressSecurityRules: e.slEgress})
+		}
+	default:
+		writeJSON(rec, http.StatusNotFound, map[string]string{"code": "NotFound"})
+	}
+	return rec.Result(), nil
+}
+
+func TestPrepareIPv6SendsIfMatchAndMergesOn412Conflict(t *testing.T) {
+	baseFake := newFake()
+	_ = baseFake.client(t) // 初始化 testKey
+
+	ef := &etagConflictFake{
+		rtETag: "rt-v1",
+		slETag: "sl-v1",
+		rtRules: []ociclient.RouteRule{{
+			Destination: "0.0.0.0/0", DestinationType: "CIDR_BLOCK", NetworkEntityID: testIGW,
+		}},
+		slEgress: []ociclient.EgressSecurityRule{{
+			Protocol: "all", Destination: "0.0.0.0/0",
+		}},
+	}
+	creds := &ociclient.Credentials{
+		TenancyOCID: "ocid1.tenancy.oc1..t1",
+		UserOCID:    "ocid1.user.oc1..u1",
+		Fingerprint: ociclient.FingerprintOf(&testKey.PublicKey),
+		Region:      testRegion,
+		PrivateKey:  testKey,
+	}
+	client, err := ociclient.New(creds, ociclient.WithHTTPClient(&http.Client{Transport: ef}))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	prep, err := PrepareIPv6(context.Background(), client, testRegion, "sub-1")
+	if err != nil {
+		t.Fatalf("PrepareIPv6 失败: %v", err)
+	}
+	if len(prep.Warnings) != 0 {
+		t.Errorf("412 冲突重读合并后不应残留警告: %v", prep.Warnings)
+	}
+	if strings.Join(ef.rtPutMatches, ",") != "rt-v1,rt-v2" {
+		t.Errorf("路由表更新应依次携带 If-Match rt-v1 与 rt-v2，实际 %v", ef.rtPutMatches)
+	}
+	if strings.Join(ef.slPutMatches, ",") != "sl-v1,sl-v2" {
+		t.Errorf("安全列表更新应依次携带 If-Match sl-v1 与 sl-v2，实际 %v", ef.slPutMatches)
+	}
+	if len(ef.rtRules) != 3 {
+		t.Errorf("重读合并后应同时保留原默认路由、并发插入的 DRG 路由与新增 ::/0 路由（共 3 条），实际 %+v", ef.rtRules)
+	}
+	if len(ef.slEgress) != 3 {
+		t.Errorf("重读合并后安全列表出站规则应共 3 条，实际 %+v", ef.slEgress)
 	}
 }

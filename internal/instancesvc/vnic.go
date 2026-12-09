@@ -20,6 +20,9 @@ const (
 	vnicWatchTimeout  = 4 * time.Minute
 )
 
+// vnicPollInterval 供单测调小轮询间隔，默认等于 vnicWatchInterval。
+var vnicPollInterval = vnicWatchInterval
+
 var (
 	// ErrVnicLimit 表示已达到规格允许的网卡数上限。
 	ErrVnicLimit = i18n.Err("vnic.limit")
@@ -183,11 +186,28 @@ func (s *Service) DetachVnic(ctx context.Context, instanceID, attachmentID strin
 // 用 context.Background 的理由同 watchLoop：用户点完就关浏览器是正常的，
 // 不能让缓存停在「网卡还没挂上」的那一刻。
 func (s *Service) watchVnic(instanceID, attachmentID, want string) {
+	key := attachmentID + ":" + want
+	s.watchMu.Lock()
+	if _, exists := s.watchingVnics[key]; exists {
+		s.watchMu.Unlock()
+		return
+	}
+	s.watchingVnics[key] = struct{}{}
+	s.watchWG.Add(1)
+	s.watchMu.Unlock()
+
 	go func() {
+		defer s.watchWG.Done()
+		defer func() {
+			s.watchMu.Lock()
+			delete(s.watchingVnics, key)
+			s.watchMu.Unlock()
+		}()
+
 		ctx, cancel := context.WithTimeout(context.Background(), vnicWatchTimeout)
 		defer cancel()
 
-		ticker := time.NewTicker(vnicWatchInterval)
+		ticker := time.NewTicker(vnicPollInterval)
 		defer ticker.Stop()
 
 		for {
@@ -217,9 +237,12 @@ func (s *Service) watchVnic(instanceID, attachmentID, want string) {
 
 			att, err := client.GetVnicAttachment(ctx, cached.Region, attachmentID)
 			if err != nil {
-				// 分离完成后挂载关系可能直接查不到，这也算落定。
-				if apiErr, ok := ociclient.AsAPIError(err); ok && apiErr.StatusCode == 404 && want == "DETACHED" {
-					settle("DETACHED")
+				if apiErr, ok := ociclient.AsAPIError(err); ok && apiErr.StatusCode == 404 {
+					if want == "DETACHED" {
+						settle("DETACHED")
+					} else {
+						settle("FAILED")
+					}
 					return
 				}
 				continue

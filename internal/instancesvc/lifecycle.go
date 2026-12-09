@@ -24,6 +24,9 @@ const (
 	watchTimeout = 15 * time.Minute
 )
 
+// watchPollInterval 供单测调小轮询周期，默认等于 watchInterval。
+var watchPollInterval = watchInterval
+
 // ErrInstanceBusy 表示实例正处于转换中，不接受新操作。
 var ErrInstanceBusy = i18n.Err("inst.busy")
 
@@ -397,16 +400,23 @@ func (s *Service) Watch(instanceID string) {
 		return
 	}
 	s.watching[instanceID] = struct{}{}
+	s.watchWG.Add(1)
 	s.watchMu.Unlock()
 
-	go s.watchLoop(instanceID)
+	initialState := ""
+	if cached, err := s.st.GetInstance(context.Background(), instanceID); err == nil && cached != nil {
+		initialState = cached.LifecycleState
+	}
+
+	go s.watchLoop(instanceID, initialState)
 }
 
 // watchLoop 轮询实例直到状态落定。
 //
 // 用 context.Background 而不是请求的 context：用户点完关机就关掉浏览器
 // 是完全正常的行为，轮询必须继续到状态落定，否则缓存会永远停在过渡态。
-func (s *Service) watchLoop(instanceID string) {
+func (s *Service) watchLoop(instanceID, initialState string) {
+	defer s.watchWG.Done()
 	defer func() {
 		s.watchMu.Lock()
 		delete(s.watching, instanceID)
@@ -416,7 +426,7 @@ func (s *Service) watchLoop(instanceID string) {
 	ctx, cancel := context.WithTimeout(context.Background(), watchTimeout)
 	defer cancel()
 
-	ticker := time.NewTicker(watchInterval)
+	ticker := time.NewTicker(watchPollInterval)
 	defer ticker.Stop()
 
 	for {
@@ -431,6 +441,9 @@ func (s *Service) watchLoop(instanceID string) {
 		if err != nil {
 			// 缓存行没了说明实例已被清理，无需继续。
 			return
+		}
+		if initialState == "" {
+			initialState = cached.LifecycleState
 		}
 
 		client, _, err := s.conns.ForID(ctx, cached.AccountID)
@@ -450,30 +463,27 @@ func (s *Service) watchLoop(instanceID string) {
 			continue
 		}
 
-		if inst.LifecycleState == cached.LifecycleState {
-			continue
-		}
-
 		if inst.LifecycleState == ociclient.LifecycleTerminated {
 			s.finishTerminated(ctx, cached)
 			return
 		}
 
-		_ = s.st.SetInstanceState(ctx, instanceID, inst.LifecycleState)
-		s.bus.Publish(Event{
-			Type: EventInstanceUpdated, InstanceID: instanceID,
-			AccountID: cached.AccountID, State: inst.LifecycleState,
-		})
+		if inst.LifecycleState != cached.LifecycleState {
+			_ = s.st.SetInstanceState(ctx, instanceID, inst.LifecycleState)
+			s.bus.Publish(Event{
+				Type: EventInstanceUpdated, InstanceID: instanceID,
+				AccountID: cached.AccountID, State: inst.LifecycleState,
+			})
+		}
 
 		if !ociclient.IsTransitionalState(inst.LifecycleState) {
-			// 状态已落定。开机会分配新的公网 IP，需要补一次网络信息，
-			// 否则列表里的 IP 列会一直显示旧值。
+			// 状态已落定（包括全量同步已抢先把缓存改成终态的情形，绝不能继续空转 15 分钟）。
+			// 开机会分配新的公网 IP，补一次网络与引导卷信息。
 			s.refreshNetwork(ctx, cached, client)
 			s.refreshBootVolume(ctx, cached, client)
 
-			// 从 PROVISIONING 落到 RUNNING 才算"新实例就绪"——
-			// 这是用户真正在等的那一刻，也是唯一值得推送的实例事件。
-			if cached.LifecycleState == ociclient.LifecycleProvisioning &&
+			// 初始为 PROVISIONING 且落到 RUNNING 才算"新实例就绪"。
+			if initialState == ociclient.LifecycleProvisioning &&
 				inst.LifecycleState == ociclient.LifecycleRunning {
 				s.notifyInstanceReady(ctx, cached.ID)
 			}
@@ -557,7 +567,7 @@ func (s *Service) refreshBootVolume(ctx context.Context, cached *store.Instance,
 			select {
 			case <-ctx.Done():
 				return
-			case <-time.After(watchInterval):
+			case <-time.After(watchPollInterval):
 			}
 		}
 		vol, err := findBootVolume(ctx, client, cached.Region, cached.CompartmentID, cached.AvailabilityDomain, cached.ID)
@@ -588,6 +598,18 @@ func (s *Service) refreshBootVolume(ctx context.Context, cached *store.Instance,
 	}
 }
 
+func sshUserFor(imageOS string) string {
+	low := strings.ToLower(imageOS)
+	switch {
+	case strings.Contains(low, "ubuntu"):
+		return "ubuntu"
+	case strings.Contains(low, "debian"):
+		return "debian"
+	default:
+		return "opc"
+	}
+}
+
 // notifyInstanceReady 推送"新实例已就绪"。
 //
 // 刻意在 refreshNetwork 之后再读一次缓存：用户最想知道的是公网 IP，
@@ -597,6 +619,11 @@ func (s *Service) notifyInstanceReady(ctx context.Context, instanceID string) {
 	if err != nil {
 		return
 	}
+	if inst.ImageOS == "" && inst.ImageID != "" {
+		if client, _, err := s.conns.ForID(ctx, inst.AccountID); err == nil {
+			inst.ImageOS = s.ImageOS(ctx, client, inst.Region, inst.ImageID)
+		}
+	}
 	fields := map[string]string{
 		i18n.M("f.instance"): inst.DisplayName,
 		i18n.M("f.region"):   inst.Region,
@@ -605,7 +632,7 @@ func (s *Service) notifyInstanceReady(ctx context.Context, instanceID string) {
 	body := ""
 	if inst.PublicIP != "" {
 		fields[i18n.M("f.public_ip")] = inst.PublicIP
-		body = "ssh ubuntu@" + inst.PublicIP
+		body = "ssh " + sshUserFor(inst.ImageOS) + "@" + inst.PublicIP
 	}
 	s.notify(ctx, notify.Message{
 		Event:  notify.EventInstanceCreated,

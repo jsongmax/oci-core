@@ -82,3 +82,46 @@ func TestPublishNeverBlocksOnSlowSubscriber(t *testing.T) {
 		t.Fatal("Publish 在订阅者未消费时发生了阻塞")
 	}
 }
+
+func TestBusCloseClosesSubscribersAndIsIdempotent(t *testing.T) {
+	bus := NewBus()
+
+	a, cancelA := bus.Subscribe()
+	b, cancelB := bus.Subscribe()
+
+	bus.Close()
+	// 幂等：重复 Close 不应 panic。
+	bus.Close()
+
+	if got := bus.SubscriberCount(); got != 0 {
+		t.Fatalf("Close 后订阅者数量 = %d，期望 0", got)
+	}
+
+	for i, ch := range []<-chan Event{a, b} {
+		select {
+		case _, open := <-ch:
+			if open {
+				t.Fatalf("订阅者 %d 在 Close 后仍未关闭", i)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("订阅者 %d 在 Close 后没有立刻读到关闭信号", i)
+		}
+	}
+
+	// Close 之后调用原来的取消函数或继续 Publish 都不应 panic。
+	cancelA()
+	cancelB()
+	bus.Publish(Event{Type: EventSyncFinished})
+
+	// Close 之后的新订阅应当立刻拿到已关闭通道，避免停机竞态下新进连接永久挂起。
+	late, cancelLate := bus.Subscribe()
+	defer cancelLate()
+	select {
+	case _, open := <-late:
+		if open {
+			t.Fatal("Close 后新订阅返回的通道应当已关闭")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Close 后新订阅发生了阻塞")
+	}
+}

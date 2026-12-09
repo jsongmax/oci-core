@@ -94,49 +94,122 @@ func EnsureNetwork(ctx context.Context, client *ociclient.Client, opts EnsureNet
 	return createNetwork(ctx, client, opts, result)
 }
 
-// createNetwork 从零建一套 VCN + 网关 + 路由 + 子网。
+// createNetwork 建或补齐一套 VCN + 网关 + 路由 + 子网。
+//
+// 具备跨轮次半成品恢复能力：若上一轮在建好 ocicore-vcn 或网关后因网络抖动/限流中断，
+// 重试时会先通过 ListVcns / ListInternetGateways / GetRouteTable 认领已有资源并只补齐缺失步骤，
+// 绝不重复调用 CreateVcn 把永久免费账号仅有的 2 个 VCN 配额打满。
 func createNetwork(ctx context.Context, client *ociclient.Client,
 	opts EnsureNetworkOptions, result *EnsureNetworkResult) (*EnsureNetworkResult, error) {
 
-	result.Created = true
-
-	vcn, err := client.CreateVcn(ctx, opts.Region, ociclient.CreateVcnRequest{
-		CompartmentID: opts.CompartmentID,
-		CidrBlock:     defaultVcnCidr,
-		DisplayName:   autoVcnName,
-		DnsLabel:      "ocicore",
-		IsIpv6Enabled: opts.EnableIPv6,
-	})
+	vcns, err := client.ListVcns(ctx, opts.Region, opts.CompartmentID)
 	if err != nil {
 		return nil, i18n.Wrap(err, "net.create_vcn_failed")
 	}
-	result.VcnID = vcn.ID
-	result.VcnName = vcn.DisplayName
-	result.Steps = append(result.Steps, i18n.M("net.step.vcn_created", vcn.DisplayName, defaultVcnCidr))
-
-	// VCN 刚创建时处于 PROVISIONING，此时挂网关会失败。
-	if err := waitVcnAvailable(ctx, client, opts.Region, vcn.ID); err != nil {
-		return nil, err
+	var vcn *ociclient.Vcn
+	for i := range vcns {
+		v := &vcns[i]
+		if v.DisplayName != autoVcnName {
+			continue
+		}
+		if v.LifecycleState == "TERMINATING" || v.LifecycleState == "TERMINATED" {
+			continue
+		}
+		if v.LifecycleState == "AVAILABLE" {
+			vcn = v
+			break
+		}
+		if vcn == nil {
+			vcn = v
+		}
 	}
 
-	gateway, err := client.CreateInternetGateway(ctx, opts.Region, opts.CompartmentID, vcn.ID, autoGatewayName)
+	if vcn == nil {
+		createdVcn, err := client.CreateVcn(ctx, opts.Region, ociclient.CreateVcnRequest{
+			CompartmentID: opts.CompartmentID,
+			CidrBlock:     defaultVcnCidr,
+			DisplayName:   autoVcnName,
+			DnsLabel:      "ocicore",
+			IsIpv6Enabled: opts.EnableIPv6,
+		})
+		if err != nil {
+			return nil, i18n.Wrap(err, "net.create_vcn_failed")
+		}
+		vcn = createdVcn
+		result.Created = true
+		result.Steps = append(result.Steps, i18n.M("net.step.vcn_created", vcn.DisplayName, defaultVcnCidr))
+	}
+	result.VcnID = vcn.ID
+	result.VcnName = vcn.DisplayName
+
+	// VCN 刚创建或正在变更时可能尚未 AVAILABLE，此时挂网关会失败。
+	if vcn.LifecycleState != "AVAILABLE" {
+		if err := waitVcnAvailable(ctx, client, opts.Region, vcn.ID); err != nil {
+			return nil, err
+		}
+		if freshVcn, err := client.GetVcn(ctx, opts.Region, vcn.ID); err == nil && freshVcn != nil {
+			vcn = freshVcn
+		}
+	}
+
+	var gateway *ociclient.InternetGateway
+	igws, err := client.ListInternetGateways(ctx, opts.Region, opts.CompartmentID, vcn.ID)
 	if err != nil {
 		return nil, i18n.Wrap(err, "net.create_igw_failed")
 	}
-	result.Steps = append(result.Steps, i18n.M("net.step.igw_created"))
+	for i := range igws {
+		g := &igws[i]
+		if g.LifecycleState != "TERMINATING" && g.LifecycleState != "TERMINATED" {
+			gateway = g
+			break
+		}
+	}
+	if gateway == nil {
+		gateway, err = client.CreateInternetGateway(ctx, opts.Region, opts.CompartmentID, vcn.ID, autoGatewayName)
+		if err != nil {
+			return nil, i18n.Wrap(err, "net.create_igw_failed")
+		}
+		result.Created = true
+		result.Steps = append(result.Steps, i18n.M("net.step.igw_created"))
+	}
 
-	// 没有这条默认路由，实例即使有公网 IP 也出不去。
+	// 没有这条默认路由，实例即使有公网 IP 也出不去。已存在有效 0.0.0.0/0 网关路由时跳过。
 	if vcn.DefaultRouteTableID != "" {
-		_, err := client.UpdateRouteTable(ctx, opts.Region, vcn.DefaultRouteTableID, []ociclient.RouteRule{{
-			Destination:     "0.0.0.0/0",
-			DestinationType: "CIDR_BLOCK",
-			NetworkEntityID: gateway.ID,
-			Description:     i18n.T(i18n.FromContext(ctx), "net.desc.default_route"),
-		}})
+		rt, err := client.GetRouteTable(ctx, opts.Region, vcn.DefaultRouteTableID)
 		if err != nil {
 			return nil, i18n.Wrap(err, "net.route_failed")
 		}
-		result.Steps = append(result.Steps, i18n.M("net.step.route"))
+		hasDefaultRoute := false
+		rules := make([]ociclient.RouteRule, 0, len(rt.RouteRules)+1)
+		hasLocalRule := false
+		for _, r := range rt.RouteRules {
+			if r.Destination == "0.0.0.0/0" && strings.HasPrefix(r.NetworkEntityID, "ocid1.internetgateway.") {
+				hasDefaultRoute = true
+				break
+			}
+			if strings.EqualFold(r.RouteType, "LOCAL") {
+				hasLocalRule = true
+				continue
+			}
+			if r.Destination == "0.0.0.0/0" {
+				continue
+			}
+			r.RouteType = ""
+			rules = append(rules, r)
+		}
+		if !hasDefaultRoute && !hasLocalRule {
+			rules = append(rules, ociclient.RouteRule{
+				Destination:     "0.0.0.0/0",
+				DestinationType: "CIDR_BLOCK",
+				NetworkEntityID: gateway.ID,
+				Description:     i18n.T(i18n.FromContext(ctx), "net.desc.default_route"),
+			})
+			if _, err := client.UpdateRouteTable(ctx, opts.Region, vcn.DefaultRouteTableID, rules); err != nil {
+				return nil, i18n.Wrap(err, "net.route_failed")
+			}
+			result.Created = true
+			result.Steps = append(result.Steps, i18n.M("net.step.route"))
+		}
 	}
 
 	// 区域级子网（不指定可用域）比 AD 级子网更灵活：
@@ -151,14 +224,11 @@ func createNetwork(ctx context.Context, client *ociclient.Client,
 	if err != nil {
 		return nil, i18n.Wrap(err, "net.create_subnet_failed")
 	}
+	result.Created = true
 	result.SubnetID = subnet.ID
 	result.SubnetName = subnet.DisplayName
 	result.Steps = append(result.Steps, i18n.M("net.step.subnet_created", subnet.DisplayName, defaultSubnetCidr))
 
-	// IPv6 不在这里处理：VCN 创建时已经带上前缀，子网前缀与路由由调用方
-	// 接着调 PrepareIPv6 完成。以前这里还会再给 VCN 申请一次前缀——每个
-	// VCN 只能有一个 Oracle 分配的前缀，那一步必然失败——失败又被吞掉，
-	// 最后创建实例时才以 "Subnet must support ipv6" 的形式暴露。
 	return result, nil
 }
 
@@ -219,7 +289,7 @@ type ChangePublicIPOptions struct {
 	ExpectPublicIP   *string
 }
 
-// ChangePublicIPResult 描述一次换 IP 的结果。
+// ChangePublicIPResult 描述一次换 IP 的结果（含两步操作中途失败时的半成品状态）。
 type ChangePublicIPResult struct {
 	OldIP         string `json:"oldIp"`
 	NewIP         string `json:"newIp"`
@@ -227,6 +297,10 @@ type ChangePublicIPResult struct {
 	PrivateIP     string `json:"privateIp,omitempty"`
 	IsPrimary     bool   `json:"isPrimary,omitempty"`
 	IsPrimaryVnic bool   `json:"isPrimaryVnic,omitempty"`
+	// OldReleased 表示旧公网 IP 已在 OCI 侧被删除或解绑（回滚也未恢复），上层必须刷缓存并记审计。
+	OldReleased bool `json:"oldReleased,omitempty"`
+	// NewBound 表示新公网 IP 已绑定到目标私网 IP（即使清理旧预留 IP 失败也已生效）。
+	NewBound bool `json:"newBound,omitempty"`
 }
 
 func isConflictErr(err error) bool {
@@ -344,9 +418,10 @@ func waitPublicIPState(ctx context.Context, client *ociclient.Client, region str
 }
 
 // rollbackRebindReserved 在解绑旧预留 IP 后后续步骤失败时，尽力将旧预留 IP 绑回原私网槽位。
-func rollbackRebindReserved(ctx context.Context, client *ociclient.Client, region, publicIPID, privateIPID string) {
+// 返回是否成功绑回。
+func rollbackRebindReserved(ctx context.Context, client *ociclient.Client, region, publicIPID, privateIPID string) bool {
 	if publicIPID == "" || privateIPID == "" {
-		return
+		return false
 	}
 	rbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
 	defer cancel()
@@ -358,8 +433,11 @@ func rollbackRebindReserved(ctx context.Context, client *ociclient.Client, regio
 		return callErr
 	})
 	if err == nil && updated != nil {
-		_, _ = waitPublicIPState(rbCtx, client, region, updated, true, privateIPID)
+		if _, waitErr := waitPublicIPState(rbCtx, client, region, updated, true, privateIPID); waitErr == nil {
+			return true
+		}
 	}
+	return false
 }
 
 // UnbindReservedIP 将一个预留公网 IP 从当前私网 IP 解绑，并轮询直到其状态回到 AVAILABLE。
@@ -439,16 +517,16 @@ func ChangePublicIP(ctx context.Context, client *ociclient.Client, region, vnicI
 				bound, bindErr = waitPublicIPState(ctx, client, region, bound, true, target.ID)
 			}
 			if bindErr != nil {
-				rollbackRebindReserved(ctx, client, region, existing.ID, target.ID)
+				rebound := rollbackRebindReserved(ctx, client, region, existing.ID, target.ID)
 				cleanCtx, cleanCancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 				_ = client.DeletePublicIP(cleanCtx, region, newPub.ID)
 				cleanCancel()
+				if !rebound {
+					result.Lifetime = ociclient.PublicIPReserved
+					result.OldReleased = true
+					return result, i18n.Wrap(bindErr, "net.bind_ip_failed")
+				}
 				return nil, i18n.Wrap(bindErr, "net.bind_ip_failed")
-			}
-			if delErr := retryIPMutation(ctx, 30*time.Second, isConflictErr, func() error {
-				return client.DeletePublicIP(ctx, region, existing.ID)
-			}); delErr != nil {
-				return nil, i18n.Wrap(delErr, "net.release_ip_failed")
 			}
 			newIP := newPub.IPAddress
 			if bound != nil && bound.IPAddress != "" {
@@ -456,6 +534,13 @@ func ChangePublicIP(ctx context.Context, client *ociclient.Client, region, vnicI
 			}
 			result.NewIP = newIP
 			result.Lifetime = ociclient.PublicIPReserved
+			result.OldReleased = true
+			result.NewBound = true
+			if delErr := retryIPMutation(ctx, 30*time.Second, isConflictErr, func() error {
+				return client.DeletePublicIP(ctx, region, existing.ID)
+			}); delErr != nil {
+				return result, i18n.Wrap(delErr, "net.release_ip_failed")
+			}
 			return result, nil
 		}
 
@@ -467,11 +552,15 @@ func ChangePublicIP(ctx context.Context, client *ociclient.Client, region, vnicI
 		if err := client.DeletePublicIP(ctx, region, existing.ID); err != nil {
 			return nil, i18n.Wrap(err, "net.release_ip_failed")
 		}
+		result.Lifetime = lifetime
+		result.OldReleased = true
 	} else if existing != nil {
 		result.OldIP = existing.IPAddress
 		if err := client.DeletePublicIP(ctx, region, existing.ID); err != nil {
 			return nil, i18n.Wrap(err, "net.release_ip_failed")
 		}
+		result.Lifetime = lifetime
+		result.OldReleased = true
 	}
 
 	createCompID := compartmentID
@@ -498,11 +587,15 @@ func ChangePublicIP(ctx context.Context, client *ociclient.Client, region, vnicI
 		err = createFn()
 	}
 	if err != nil {
+		if result.OldReleased {
+			return result, i18n.Wrap(err, "net.new_ip_failed")
+		}
 		return nil, i18n.Wrap(err, "net.new_ip_failed")
 	}
 
 	result.NewIP = created.IPAddress
 	result.Lifetime = lifetime
+	result.NewBound = true
 	return result, nil
 }
 

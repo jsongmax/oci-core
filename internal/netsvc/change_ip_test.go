@@ -124,7 +124,7 @@ func TestChangePublicIPSecondaryReserved(t *testing.T) {
 		t.Fatalf("未显式允许时应返回 ErrReservedIP，实际为 %v", err)
 	}
 
-	// P1-1: 允许更换预留 IP 但未回传正确旧 IP 地址必须返回 ErrConfirmReservedIP。
+	// 允许更换预留 IP 但未回传正确旧 IP 地址必须返回 ErrConfirmReservedIP。
 	if _, err := ChangePublicIP(t.Context(), client, "ap-chuncheon-1", "vnic-1", "comp-1", ChangePublicIPOptions{
 		PrivateIPID:   "priv-2",
 		AllowReserved: true,
@@ -559,4 +559,74 @@ func TestSecondaryPrivateIPCreateAndDelete(t *testing.T) {
 	if deleteAttempts != 2 || deleted.PrivateIP != "10.0.0.9" || deleted.UnboundPublicIP != "152.67.9.9" {
 		t.Fatalf("删除结果不符: attempts=%d res=%+v", deleteAttempts, deleted)
 	}
+}
+
+func TestChangePublicIPReturnsStructuredPartialOutcomeOnSecondStepFailure(t *testing.T) {
+	prevInterval := changeIPRetryInterval
+	changeIPRetryInterval = time.Millisecond
+	t.Cleanup(func() { changeIPRetryInterval = prevInterval })
+	prevPoll := publicIPPollInterval
+	publicIPPollInterval = time.Millisecond
+	t.Cleanup(func() { publicIPPollInterval = prevPoll })
+
+	t.Run("临时IP删旧成功建新失败时返回OldReleased", func(t *testing.T) {
+		client := newMockOCIClient(t, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/privateIps"):
+				_, _ = w.Write([]byte(`[{"id":"priv-1","vnicId":"vnic-1","ipAddress":"10.0.0.10","isPrimary":true}]`))
+			case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/publicIps/actions/getByPrivateIpId"):
+				_, _ = w.Write([]byte(`{"id":"pub-old","ipAddress":"203.0.113.10","lifetime":"EPHEMERAL","privateIpId":"priv-1"}`))
+			case r.Method == http.MethodDelete && strings.HasSuffix(r.URL.Path, "/publicIps/pub-old"):
+				w.WriteHeader(http.StatusNoContent)
+			case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/publicIps"):
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"code":"InvalidParameter","message":"simulated create failure"}`))
+			default:
+				http.NotFound(w, r)
+			}
+		})
+
+		res, err := ChangePublicIP(t.Context(), client, "ap-chuncheon-1", "vnic-1", "comp-1", ChangePublicIPOptions{})
+		if err == nil {
+			t.Fatal("第二步创建失败应当返回错误")
+		}
+		if res == nil || !res.OldReleased || res.NewBound || res.OldIP != "203.0.113.10" || !res.IsPrimary {
+			t.Fatalf("应返回结构化半成品结果（OldReleased=true），实际 %+v", res)
+		}
+	})
+
+	t.Run("预留IP绑新成功删旧失败时返回NewBound", func(t *testing.T) {
+		client := newMockOCIClient(t, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/privateIps"):
+				_, _ = w.Write([]byte(`[{"id":"priv-1","vnicId":"vnic-1","ipAddress":"10.0.0.10","isPrimary":true}]`))
+			case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/publicIps/actions/getByPrivateIpId"):
+				_, _ = w.Write([]byte(`{"id":"pub-old","ipAddress":"152.67.1.2","lifetime":"RESERVED","privateIpId":"priv-1","lifecycleState":"ASSIGNED"}`))
+			case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/publicIps"):
+				_, _ = w.Write([]byte(`{"id":"pub-new","ipAddress":"152.67.9.9","lifetime":"RESERVED","lifecycleState":"AVAILABLE"}`))
+			case r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/publicIps/pub-old"):
+				_, _ = w.Write([]byte(`{"id":"pub-old","ipAddress":"152.67.1.2","lifetime":"RESERVED","privateIpId":"","lifecycleState":"AVAILABLE"}`))
+			case r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/publicIps/pub-new"):
+				_, _ = w.Write([]byte(`{"id":"pub-new","ipAddress":"152.67.9.9","lifetime":"RESERVED","privateIpId":"priv-1","lifecycleState":"ASSIGNED"}`))
+			case r.Method == http.MethodDelete && strings.HasSuffix(r.URL.Path, "/publicIps/pub-old"):
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write([]byte(`{"code":"NotAuthorized","message":"cannot delete old reserved ip"}`))
+			default:
+				http.NotFound(w, r)
+			}
+		})
+
+		res, err := ChangePublicIP(t.Context(), client, "ap-chuncheon-1", "vnic-1", "comp-1", ChangePublicIPOptions{
+			AllowReserved: true,
+			ConfirmIP:     "152.67.1.2",
+		})
+		if err == nil {
+			t.Fatal("删除旧预留 IP 失败应当返回错误")
+		}
+		if res == nil || !res.OldReleased || !res.NewBound || res.OldIP != "152.67.1.2" || res.NewIP != "152.67.9.9" {
+			t.Fatalf("应返回结构化半成品结果（OldReleased=true, NewBound=true），实际 %+v", res)
+		}
+	})
 }

@@ -44,9 +44,10 @@ const subBuffer = 64
 // 刻意不做持久化：SSE 断线重连后前端会重新拉一次全量列表，
 // 补发历史事件既复杂又没有必要。
 type Bus struct {
-	mu   sync.Mutex
-	subs map[int]chan Event
-	next int
+	mu     sync.Mutex
+	subs   map[int]chan Event
+	next   int
+	closed bool
 }
 
 // NewBus 创建事件总线。
@@ -56,9 +57,16 @@ func NewBus() *Bus {
 
 // Subscribe 注册一个订阅者，返回事件通道与取消函数。
 // 调用方必须在结束时调用取消函数，否则订阅会一直占着。
+// 若总线已关闭，返回一个已关闭的通道与空取消函数，调用方会立刻读到结束信号而不会挂起。
 func (b *Bus) Subscribe() (<-chan Event, func()) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+
+	if b.closed {
+		ch := make(chan Event)
+		close(ch)
+		return ch, func() {}
+	}
 
 	id := b.next
 	b.next++
@@ -75,6 +83,21 @@ func (b *Bus) Subscribe() (<-chan Event, func()) {
 	}
 }
 
+// Close 关闭事件总线并关闭全部活跃订阅通道，使所有 SSE 长连接在停机时立即退出。
+// 重复调用是幂等的。
+func (b *Bus) Close() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed {
+		return
+	}
+	b.closed = true
+	for id, ch := range b.subs {
+		delete(b.subs, id)
+		close(ch)
+	}
+}
+
 // Publish 向所有订阅者广播。
 //
 // 对满了的订阅者直接丢弃事件而不是阻塞：一个卡住的浏览器标签页
@@ -85,6 +108,9 @@ func (b *Bus) Publish(e Event) {
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if b.closed {
+		return
+	}
 	for _, ch := range b.subs {
 		select {
 		case ch <- e:
