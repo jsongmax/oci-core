@@ -6,6 +6,8 @@ package ociconn
 
 import (
 	"context"
+	"errors"
+	"net"
 	"net/http"
 	"net/url"
 	"sync"
@@ -16,6 +18,22 @@ import (
 	"ocicore/internal/store"
 )
 
+// Option 定制 Factory（例如在离线测试中注入自定义传输层）。
+type Option func(*Factory)
+
+// WithTransport 替换直连账号所使用的底层 HTTP 传输层，仅供测试拦截出站请求。
+func WithTransport(rt http.RoundTripper) Option {
+	return func(f *Factory) { f.transport = rt }
+}
+
+// WithProxyGuard 显式指定账号代理拨号是否放行回环/私网地址以及额外放行网段。
+// 无论 allowPrivate 为何值，云元数据（169.254.0.0/16、fe80::/10）、未指定地址（0.0.0.0/8、::）与组播/广播始终被拦截。
+func WithProxyGuard(allowPrivate bool, allowed []*net.IPNet) Option {
+	return func(f *Factory) {
+		f.SetProxyGuard(allowPrivate, allowed)
+	}
+}
+
 // Factory 按账号 ID 产出 OCI 客户端，并缓存已建好的客户端。
 //
 // 缓存的意义不在于省内存，而在于避免每次请求都做一次 RSA 私钥解析——
@@ -23,48 +41,233 @@ import (
 type Factory struct {
 	st *store.Store
 
-	mu      sync.RWMutex
-	cache   map[string]*cacheEntry
-	timeout time.Duration
+	mu        sync.RWMutex
+	cache     map[string]*cacheEntry
+	buildMu   sync.Mutex
+	inflight  map[string]*inflightBuild
+	timeout   time.Duration
+	transport http.RoundTripper
+	onBuild   func(accountID string)
+
+	guardMu      sync.RWMutex
+	guardSet     bool
+	allowPrivate bool
+	allowedNets  []*net.IPNet
 
 	// limiter 由所有账号的客户端共享，是唯一能拦住跨账号并发总量的地方。
 	// 各操作内部的信号量只管自己那次操作的扇出，管不住彼此叠加。
 	limiter *ociclient.Limiter
 }
 
+type inflightBuild struct {
+	done   chan struct{}
+	client *ociclient.Client
+	err    error
+}
+
 type cacheEntry struct {
 	client *ociclient.Client
 	// updatedAt 取自账号行，账号被改过（例如轮换密钥）就作废重建。
-	updatedAt time.Time
+	updatedAt      time.Time
+	proxyID        string
+	proxyUpdatedAt time.Time
 }
 
 // New 创建工厂。
-func New(st *store.Store) *Factory {
-	return &Factory{
-		st:      st,
-		cache:   make(map[string]*cacheEntry),
-		timeout: 30 * time.Second,
-		limiter: ociclient.NewLimiter(ociclient.DefaultGlobalConcurrency),
+func New(st *store.Store, opts ...Option) *Factory {
+	f := &Factory{
+		st:       st,
+		cache:    make(map[string]*cacheEntry),
+		inflight: make(map[string]*inflightBuild),
+		timeout:  30 * time.Second,
+		limiter:  ociclient.NewLimiter(ociclient.DefaultGlobalConcurrency),
 	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(f)
+		}
+	}
+	return f
 }
 
-// For 返回某账号的客户端。账号自上次建连后被修改过就会重建。
-func (f *Factory) For(ctx context.Context, acc *store.Account) (*ociclient.Client, error) {
+func (f *Factory) checkProxyNoEvict(ctx context.Context, acc *store.Account) (string, time.Time, error) {
+	proxyID, err := f.st.AccountProxyID(ctx, acc.ID)
+	if err != nil {
+		return "", time.Time{}, err
+	}
+	if proxyID == "" {
+		return "", time.Time{}, nil
+	}
+	p, err := f.st.GetProxy(ctx, proxyID)
+	if err != nil {
+		return "", time.Time{}, i18n.Wrap(err, "conn.proxy_unavailable", acc.Alias)
+	}
+	if !p.Enabled {
+		return "", time.Time{}, i18n.Wrap(store.ErrProxyDisabled, "conn.proxy_disabled", acc.Alias)
+	}
+	return proxyID, p.UpdatedAt, nil
+}
+
+func (f *Factory) cachedMatch(acc *store.Account, proxyID string, proxyUpdatedAt time.Time) *ociclient.Client {
 	f.mu.RLock()
 	entry, ok := f.cache[acc.ID]
 	f.mu.RUnlock()
-	if ok && entry.updatedAt.Equal(acc.UpdatedAt) {
-		return entry.client, nil
+	if ok && entry.updatedAt.Equal(acc.UpdatedAt) &&
+		entry.proxyID == proxyID &&
+		(proxyID == "" || entry.proxyUpdatedAt.Equal(proxyUpdatedAt)) {
+		return entry.client
 	}
+	return nil
+}
 
-	client, err := f.build(ctx, acc)
+// For 返回某账号的客户端。账号或所绑代理自上次建连后被修改、停用时会自动作废重建或失败关闭；
+// 并发冷启动建连按账号单飞合并，并在写入缓存前加锁复核账号仍存在且版本未变。
+func (f *Factory) For(ctx context.Context, acc *store.Account) (*ociclient.Client, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	proxyID, proxyUpdatedAt, err := f.checkProxyNoEvict(ctx, acc)
 	if err != nil {
+		if !errors.Is(err, store.ErrNotFound) {
+			f.Invalidate(acc.ID)
+		}
 		return nil, err
 	}
 
+	if c := f.cachedMatch(acc, proxyID, proxyUpdatedAt); c != nil {
+		return c, nil
+	}
+
+	f.buildMu.Lock()
+	if c := f.cachedMatch(acc, proxyID, proxyUpdatedAt); c != nil {
+		f.buildMu.Unlock()
+		return c, nil
+	}
+	if call, exists := f.inflight[acc.ID]; exists {
+		f.buildMu.Unlock()
+		select {
+		case <-call.done:
+			return call.client, call.err
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	call := &inflightBuild{done: make(chan struct{})}
+	f.inflight[acc.ID] = call
+	f.buildMu.Unlock()
+
+	defer func() {
+		f.buildMu.Lock()
+		delete(f.inflight, acc.ID)
+		f.buildMu.Unlock()
+		close(call.done)
+	}()
+
+	buildCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+
+	client, err := f.build(buildCtx, acc)
+	if f.onBuild != nil {
+		f.onBuild(acc.ID)
+	}
+	if err != nil {
+		call.err = err
+		return nil, err
+	}
+
+	// 写入缓存前在写锁下复核库内账号行：若建连期间账号已被删除或凭据/代理已被轮换，
+	// 绝不能把已删除或陈旧的客户端重新塞回缓存。
 	f.mu.Lock()
-	f.cache[acc.ID] = &cacheEntry{client: client, updatedAt: acc.UpdatedAt}
+	freshAcc, checkErr := f.st.GetAccount(buildCtx, acc.ID)
+	if checkErr != nil {
+		old := f.cache[acc.ID]
+		delete(f.cache, acc.ID)
+		f.mu.Unlock()
+		client.Close()
+		if old != nil && old.client != nil {
+			old.client.Close()
+		}
+		call.err = checkErr
+		return nil, checkErr
+	}
+	freshProxyID, freshProxyUpdatedAt, proxyErr := f.checkProxyNoEvict(buildCtx, freshAcc)
+	if proxyErr != nil {
+		old := f.cache[acc.ID]
+		delete(f.cache, acc.ID)
+		f.mu.Unlock()
+		client.Close()
+		if old != nil && old.client != nil {
+			old.client.Close()
+		}
+		call.err = proxyErr
+		return nil, proxyErr
+	}
+	if !freshAcc.UpdatedAt.Equal(acc.UpdatedAt) ||
+		freshProxyID != proxyID ||
+		(freshProxyID != "" && !freshProxyUpdatedAt.Equal(proxyUpdatedAt)) {
+		f.mu.Unlock()
+		client.Close()
+
+		rebuilt, rbErr := f.build(buildCtx, freshAcc)
+		if f.onBuild != nil {
+			f.onBuild(freshAcc.ID)
+		}
+		if rbErr != nil {
+			call.err = rbErr
+			return nil, rbErr
+		}
+
+		f.mu.Lock()
+		latestAcc, lErr := f.st.GetAccount(buildCtx, acc.ID)
+		lProxyID, lProxyUpdated, lpErr := f.checkProxyNoEvict(buildCtx, freshAcc)
+		if lErr != nil || lpErr != nil {
+			old := f.cache[acc.ID]
+			delete(f.cache, acc.ID)
+			f.mu.Unlock()
+			rebuilt.Close()
+			if old != nil && old.client != nil {
+				old.client.Close()
+			}
+			if lErr != nil {
+				call.err = lErr
+				return nil, lErr
+			}
+			call.err = lpErr
+			return nil, lpErr
+		}
+		if latestAcc.UpdatedAt.Equal(freshAcc.UpdatedAt) &&
+			lProxyID == freshProxyID &&
+			(lProxyID == "" || lProxyUpdated.Equal(freshProxyUpdatedAt)) {
+			old := f.cache[acc.ID]
+			f.cache[acc.ID] = &cacheEntry{
+				client:         rebuilt,
+				updatedAt:      freshAcc.UpdatedAt,
+				proxyID:        freshProxyID,
+				proxyUpdatedAt: freshProxyUpdatedAt,
+			}
+			f.mu.Unlock()
+			if old != nil && old.client != nil && old.client != rebuilt {
+				old.client.Close()
+			}
+		} else {
+			f.mu.Unlock()
+		}
+		call.client = rebuilt
+		return rebuilt, nil
+	}
+
+	old := f.cache[acc.ID]
+	f.cache[acc.ID] = &cacheEntry{
+		client:         client,
+		updatedAt:      acc.UpdatedAt,
+		proxyID:        proxyID,
+		proxyUpdatedAt: proxyUpdatedAt,
+	}
 	f.mu.Unlock()
+	if old != nil && old.client != nil && old.client != client {
+		old.client.Close()
+	}
+	call.client = client
 	return client, nil
 }
 
@@ -81,11 +284,44 @@ func (f *Factory) ForID(ctx context.Context, accountID string) (*ociclient.Clien
 	return client, acc, nil
 }
 
-// Invalidate 丢弃某账号的缓存客户端。账号被删除或密钥轮换后应调用。
+// Invalidate 丢弃某账号的缓存客户端并释放其空闲连接。账号被删除或密钥轮换后应调用。
 func (f *Factory) Invalidate(accountID string) {
 	f.mu.Lock()
+	old := f.cache[accountID]
 	delete(f.cache, accountID)
 	f.mu.Unlock()
+	if old != nil && old.client != nil {
+		old.client.Close()
+	}
+}
+
+// SetProxyGuard 更新工厂新建代理客户端时使用的拨号守卫策略，并清空已有缓存以便新策略即时生效。
+func (f *Factory) SetProxyGuard(allowPrivate bool, allowed []*net.IPNet) {
+	f.guardMu.Lock()
+	f.guardSet = true
+	f.allowPrivate = allowPrivate
+	f.allowedNets = allowed
+	f.guardMu.Unlock()
+
+	f.mu.Lock()
+	old := f.cache
+	f.cache = make(map[string]*cacheEntry)
+	f.mu.Unlock()
+	for _, e := range old {
+		if e != nil && e.client != nil {
+			e.client.Close()
+		}
+	}
+}
+
+func (f *Factory) resolveProxyGuard() (bool, []*net.IPNet) {
+	f.guardMu.RLock()
+	set, allow, nets := f.guardSet, f.allowPrivate, f.allowedNets
+	f.guardMu.RUnlock()
+	if set {
+		return allow, nets
+	}
+	return ociclient.DefaultProxyGuard()
 }
 
 func (f *Factory) build(ctx context.Context, acc *store.Account) (*ociclient.Client, error) {
@@ -104,16 +340,24 @@ func (f *Factory) build(ctx context.Context, acc *store.Account) (*ociclient.Cli
 	}
 	if proxyURL != "" {
 		u, err := url.Parse(proxyURL)
-		if err != nil {
+		if err != nil || u.Host == "" {
+			if err == nil {
+				err = errors.New("missing proxy host")
+			}
 			return nil, i18n.Wrap(err, "conn.proxy_invalid", acc.Alias)
 		}
-		// 用 ociclient 那份带 8 秒拨号超时的传输层，而不是
-		// http.DefaultTransport —— 代理是最容易不通的一环，
-		// 不设拨号超时会让它一路挂到 30 秒总超时。
-		transport := ociclient.NewTransport()
-		transport.Proxy = http.ProxyURL(u)
+		// 用 ociclient 那份带 8 秒拨号超时与 netguard.ProxyControl 边界守卫的传输层，
+		// 而不是 http.DefaultTransport —— 既避免不通的代理一路挂满 30 秒总超时，
+		// 也彻底拦截指向云元数据（169.254.0.0/16）、未指定地址或未授权私网的代理目标。
+		allowPrivate, allowedNets := f.resolveProxyGuard()
+		transport := ociclient.NewProxyTransport(u, allowPrivate, allowedNets)
 		opts = append(opts, ociclient.WithHTTPClient(&http.Client{
 			Transport: transport,
+			Timeout:   f.timeout,
+		}))
+	} else if f.transport != nil {
+		opts = append(opts, ociclient.WithHTTPClient(&http.Client{
+			Transport: f.transport,
 			Timeout:   f.timeout,
 		}))
 	}
@@ -138,6 +382,9 @@ func (f *Factory) proxyFor(ctx context.Context, acc *store.Account) (string, err
 	}
 	u, err := f.st.ProxyURL(ctx, proxyID)
 	if err != nil {
+		if errors.Is(err, store.ErrProxyDisabled) {
+			return "", i18n.Wrap(err, "conn.proxy_disabled", acc.Alias)
+		}
 		return "", i18n.Wrap(err, "conn.proxy_unavailable", acc.Alias)
 	}
 	return u, nil

@@ -3,6 +3,7 @@ package proxypool
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/url"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"ocicore/internal/i18n"
+	"ocicore/internal/netguard"
 	"ocicore/internal/ociclient"
 )
 
@@ -37,17 +39,52 @@ type CheckResult struct {
 	Region string `json:"region"`
 }
 
+// CheckerOption 定制代理检测器的出网安全策略。
+type CheckerOption func(*Checker)
+
+// WithProxyGuard 显式指定代理拨号是否允许连接私网/回环地址以及额外放行网段。
+// 无论 allowPrivate 为何值，云元数据（169.254.0.0/16、fe80::/10）、未指定地址（0.0.0.0/8、::）与组播/广播始终被拦截。
+func WithProxyGuard(allowPrivate bool, allowed []*net.IPNet) CheckerOption {
+	return func(c *Checker) {
+		c.SetProxyGuard(allowPrivate, allowed)
+	}
+}
+
 // Checker 执行存活检测。
 type Checker struct {
 	Timeout time.Duration
+
+	guardSet     bool
+	allowPrivate bool
+	allowedNets  []*net.IPNet
 }
 
-// NewChecker 构造检测器。
-func NewChecker(timeout time.Duration) *Checker {
+// NewChecker 构造检测器。未显式传入 WithProxyGuard 时自动遵循 OCICORE_ALLOW_PRIVATE_PROXY 与 OCICORE_PROXY_ALLOWED_NETS。
+func NewChecker(timeout time.Duration, opts ...CheckerOption) *Checker {
 	if timeout <= 0 {
 		timeout = DefaultCheckTimeout
 	}
-	return &Checker{Timeout: timeout}
+	c := &Checker{Timeout: timeout}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(c)
+		}
+	}
+	return c
+}
+
+// SetProxyGuard 更新检测器的代理拨号网段守卫配置。
+func (c *Checker) SetProxyGuard(allowPrivate bool, allowed []*net.IPNet) {
+	c.guardSet = true
+	c.allowPrivate = allowPrivate
+	c.allowedNets = allowed
+}
+
+func (c *Checker) resolveGuard() (bool, []*net.IPNet) {
+	if c != nil && c.guardSet {
+		return c.allowPrivate, c.allowedNets
+	}
+	return ociclient.DefaultProxyGuard()
 }
 
 // Check 通过代理访问 OCI 的端点，确认这条路真的能走通。
@@ -68,8 +105,12 @@ func (c *Checker) Check(ctx context.Context, proxyURL, region string) CheckResul
 	res := CheckResult{Status: StatusFail, CheckedAt: time.Now(), Region: region}
 
 	u, err := url.Parse(proxyURL)
-	if err != nil {
-		res.Error = i18n.M("proxy.addr_invalid", err.Error())
+	if err != nil || u.Host == "" {
+		errMsg := "missing host"
+		if err != nil {
+			errMsg = err.Error()
+		}
+		res.Error = i18n.M("proxy.addr_invalid", errMsg)
 		return res
 	}
 
@@ -79,19 +120,21 @@ func (c *Checker) Check(ctx context.Context, proxyURL, region string) CheckResul
 		return res
 	}
 
+	timeout := c.Timeout
+	if timeout <= 0 {
+		timeout = DefaultCheckTimeout
+	}
+	allowPrivate, allowedNets := c.resolveGuard()
 	transport := &http.Transport{
-		Proxy: http.ProxyURL(u),
-		DialContext: (&net.Dialer{
-			Timeout:   c.Timeout,
-			KeepAlive: 30 * time.Second,
-		}).DialContext,
-		TLSHandshakeTimeout: c.Timeout,
+		Proxy:               http.ProxyURL(u),
+		DialContext:         ociclient.NewGuardedProxyDialContext(timeout, allowPrivate, allowedNets),
+		TLSHandshakeTimeout: timeout,
 		// 检测是一次性的，别在连接池里留下东西。
 		DisableKeepAlives: true,
 	}
 	client := &http.Client{
 		Transport: transport,
-		Timeout:   c.Timeout,
+		Timeout:   timeout,
 		// 不跟随跳转：我们只关心第一个响应回来没有。
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
@@ -99,7 +142,7 @@ func (c *Checker) Check(ctx context.Context, proxyURL, region string) CheckResul
 	}
 	defer client.CloseIdleConnections()
 
-	ctx, cancel := context.WithTimeout(ctx, c.Timeout)
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodHead, target, nil)
@@ -119,8 +162,18 @@ func (c *Checker) Check(ctx context.Context, proxyURL, region string) CheckResul
 	}
 	defer resp.Body.Close()
 
-	// 任何 HTTP 状态码都算通。这是个未认证请求，Oracle 回 401 或 404
-	// 恰恰证明请求到达了它——那正是我们要确认的事。
+	// 407 说明代理自身鉴权未过；无 opc-request-id 的 5xx 说明是代理网关（如 Squid/Nginx）
+	// 报错而根本没有到达 Oracle 服务端，两者都必须判为失败而非可用。
+	if resp.StatusCode == http.StatusProxyAuthRequired {
+		res.Error = i18n.M("proxy.auth_failed")
+		return res
+	}
+	if resp.StatusCode >= 500 && strings.TrimSpace(resp.Header.Get("opc-request-id")) == "" {
+		res.Error = fmt.Sprintf("HTTP %d", resp.StatusCode)
+		return res
+	}
+
+	// Oracle 返回 401 或 404（或带 opc-request-id 的响应）证明请求确实抵达了 OCI 端点。
 	res.Status = StatusOK
 	return res
 }
@@ -136,40 +189,113 @@ func (c *Checker) Check(ctx context.Context, proxyURL, region string) CheckResul
 // 代理本身连不上要换代理，认证失败要改密码，到不了 OCI 说明这条代理
 // 出口被墙——不区分开，用户只能挨个试。
 func describeErr(err error) string {
+	origErr := err
+	var uerr *url.Error
+	if errors.As(err, &uerr) && uerr.Err != nil {
+		err = uerr.Err
+	}
 	msg := err.Error()
-	// 小写化再比对：http.Client 的超时说的是 "Client.Timeout"（大写 T），
-	// 而拨号超时说的是 "i/o timeout"（小写）。只认一种会漏掉另一种，
-	// 于是那条错误一路掉进"原样保留"分支，用户看到一串英文。
+	// 保留原始完整文本以识别 "Head ...: proxyconnect" 等上下文提示，但在回显兜底时只用脱敏后的短消息。
+	fullLow := strings.ToLower(origErr.Error())
 	low := strings.ToLower(msg)
 
 	switch {
-	case errors.Is(err, context.DeadlineExceeded),
-		strings.Contains(low, "timeout"),
-		strings.Contains(low, "deadline exceeded"):
-		if strings.Contains(low, "proxyconnect") {
+	case errors.Is(origErr, netguard.ErrEgressBlocked):
+		return i18n.M("proxy.egress_blocked")
+	case errors.Is(origErr, context.DeadlineExceeded),
+		strings.Contains(fullLow, "timeout"),
+		strings.Contains(fullLow, "deadline exceeded"):
+		if strings.Contains(fullLow, "proxyconnect") {
 			return i18n.M("proxy.connect_timeout")
 		}
 		return i18n.M("proxy.oci_timeout")
-	case strings.Contains(low, "proxy authentication required"), strings.Contains(msg, "407"):
+	case strings.Contains(fullLow, "proxy authentication required"), strings.Contains(origErr.Error(), "407"):
 		return i18n.M("proxy.auth_failed")
 	// "connection refused" 是 Unix 的措辞，Windows 说的是 "actively refused"。
 	// 部署目标虽是 Linux，但不少人在 Windows 上本地跑，两种都认。
-	case strings.Contains(low, "connection refused"),
-		strings.Contains(low, "actively refused"):
+	case strings.Contains(fullLow, "connection refused"),
+		strings.Contains(fullLow, "actively refused"):
 		return i18n.M("proxy.refused")
-	case strings.Contains(low, "no such host"):
+	case strings.Contains(fullLow, "no such host"):
 		return i18n.M("proxy.dns")
-	// 连上了却立刻断开，几乎总是协议对不上：最常见的是把 socks5 端口
-	// 配成了 http://，或者反过来。这条如果不点破，用户会以为代理挂了，
-	// 去找代理商而不是检查那一行开头写的是什么。
-	case strings.Contains(low, "unexpected eof"),
-		strings.Contains(low, "malformed http response"):
+	// 连上了却收到非 HTTP 字节流或立刻断开（含代理连到了非 HTTP 端口时的原始 banner 行），
+	// 一律归为握手/协议异常，绝不把对端原始响应行原样回显出去。
+	case strings.Contains(fullLow, "unexpected eof"),
+		strings.Contains(fullLow, "malformed http"),
+		strings.Contains(fullLow, "malformed mime header"),
+		strings.Contains(fullLow, "transport connection broken"),
+		strings.Contains(fullLow, "invalid header field"),
+		strings.Contains(fullLow, "unsolicited response"):
 		return i18n.M("proxy.handshake")
 	case strings.Contains(low, "socks"):
-		return i18n.M("proxy.socks", msg)
+		return i18n.M("proxy.socks", scrubRawResponseLine(msg))
 	}
-	// 认不出来就保留原文。宁可长一点，也不要把排障线索吃掉。
-	return msg
+	// 认不出来时保留排障线索，但剥离可能夹带的 URL、引号包裹的原始响应行及控制字符。
+	return scrubRawResponseLine(msg)
+}
+
+// scrubRawResponseLine 清理未识别网络错误中的 URL（防凭据泄露）、引号包裹的对端原始响应行与多行控制字符。
+func scrubRawResponseLine(msg string) string {
+	if idx := strings.IndexAny(msg, "\r\n"); idx >= 0 {
+		msg = msg[:idx]
+	}
+	// 剥离双引号包裹的原始字节回显（例如 net/http / bufio 用 %q 打印的非预期对端 banner）。
+	var b strings.Builder
+	b.Grow(len(msg))
+	inQuote := false
+	escaped := false
+	for i := 0; i < len(msg); i++ {
+		ch := msg[i]
+		if inQuote {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if ch == '\\' {
+				escaped = true
+				continue
+			}
+			if ch == '"' {
+				inQuote = false
+				b.WriteString("[redacted]")
+			}
+			continue
+		}
+		if ch == '"' {
+			inQuote = true
+			continue
+		}
+		if ch < 0x20 || ch == 0x7f {
+			continue
+		}
+		b.WriteByte(ch)
+	}
+	if inQuote {
+		b.WriteString("[redacted]")
+	}
+	cleaned := b.String()
+
+	// 剥离任何 http:// 或 https:// 地址片段。
+	for _, scheme := range []string{"http://", "https://", "socks5://", "socks5h://"} {
+		for {
+			low := strings.ToLower(cleaned)
+			idx := strings.Index(low, scheme)
+			if idx < 0 {
+				break
+			}
+			end := idx + len(scheme)
+			for end < len(cleaned) && cleaned[end] > ' ' {
+				end++
+			}
+			cleaned = cleaned[:idx] + "[redacted-url]" + cleaned[end:]
+		}
+	}
+
+	runes := []rune(strings.TrimSpace(cleaned))
+	if len(runes) > 160 {
+		return string(runes[:160]) + "…"
+	}
+	return string(runes)
 }
 
 // DuplicateOf 在已有绑定里找出与 proxyID 冲突的账号。

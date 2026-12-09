@@ -3,13 +3,17 @@ package accountsvc
 
 import (
 	"context"
+	"errors"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"ocicore/internal/i18n"
+	"ocicore/internal/netguard"
 	"ocicore/internal/ociclient"
 )
 
@@ -59,13 +63,81 @@ type Draft struct {
 	PrivateKeyPEM string
 	Region        string
 	ProxyURL      string
+
+	// AllowPrivateProxy 与 ProxyAllowedNets 可选覆盖默认代理拨号边界策略；
+	// 留空（nil）时采用 SetDefaultProxyGuard 或环境变量 OCICORE_ALLOW_PRIVATE_PROXY / OCICORE_PROXY_ALLOWED_NETS。
+	AllowPrivateProxy *bool
+	ProxyAllowedNets  []*net.IPNet
+}
+
+type proxyGuardState struct {
+	set          bool
+	allowPrivate bool
+	allowedNets  []*net.IPNet
+}
+
+var (
+	defaultGuardMu sync.RWMutex
+	defaultGuard   proxyGuardState
+)
+
+// Option 定制账号草稿客户端的代理拨号守卫策略。
+type Option func(*proxyGuardState)
+
+// WithProxyGuard 显式指定草稿探测代理拨号是否放行私网/回环以及额外允许网段。
+func WithProxyGuard(allowPrivate bool, allowed []*net.IPNet) Option {
+	return func(s *proxyGuardState) {
+		s.set = true
+		s.allowPrivate = allowPrivate
+		s.allowedNets = allowed
+	}
+}
+
+// SetDefaultProxyGuard 设置 accountsvc 包级默认代理出网守卫策略（例如在服务启动时由 config 注入）。
+func SetDefaultProxyGuard(allowPrivate bool, allowed []*net.IPNet) {
+	defaultGuardMu.Lock()
+	defaultGuard = proxyGuardState{
+		set:          true,
+		allowPrivate: allowPrivate,
+		allowedNets:  allowed,
+	}
+	defaultGuardMu.Unlock()
+}
+
+// ResetDefaultProxyGuard 清除包级覆盖，恢复从环境变量推导默认代理守卫策略（主要供测试使用）。
+func ResetDefaultProxyGuard() {
+	defaultGuardMu.Lock()
+	defaultGuard = proxyGuardState{}
+	defaultGuardMu.Unlock()
+}
+
+func resolveDraftProxyGuard(d Draft, opts ...Option) (bool, []*net.IPNet) {
+	var st proxyGuardState
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&st)
+		}
+	}
+	if st.set {
+		return st.allowPrivate, st.allowedNets
+	}
+	if d.AllowPrivateProxy != nil {
+		return *d.AllowPrivateProxy, d.ProxyAllowedNets
+	}
+	defaultGuardMu.RLock()
+	g := defaultGuard
+	defaultGuardMu.RUnlock()
+	if g.set {
+		return g.allowPrivate, g.allowedNets
+	}
+	return ociclient.DefaultProxyGuard()
 }
 
 // probeTimeout 是整个校验流程的上限。用户在等这个结果，不能让它挂太久。
 const probeTimeout = 20 * time.Second
 
 // CheckDraft 校验一份尚未保存的凭据。
-func CheckDraft(ctx context.Context, d Draft) Result {
+func CheckDraft(ctx context.Context, d Draft, checkOpts ...Option) Result {
 	var res Result
 
 	key, err := ociclient.ParsePrivateKey([]byte(d.PrivateKeyPEM))
@@ -99,7 +171,7 @@ func CheckDraft(ctx context.Context, d Draft) Result {
 		Key: "fingerprint", Label: i18n.M("acct.step.fingerprint"), OK: true, Detail: creds.Fingerprint,
 	})
 
-	opts, err := clientOptions(d.ProxyURL)
+	opts, err := clientOptionsForDraft(d, false, checkOpts...)
 	if err != nil {
 		res.Steps = append(res.Steps, Step{Key: "proxy", Label: i18n.M("acct.step.proxy"), OK: false, Detail: err.Error()})
 		res.ErrorText = err.Error()
@@ -111,6 +183,7 @@ func CheckDraft(ctx context.Context, d Draft) Result {
 		res.ErrorText = err.Error()
 		return res
 	}
+	defer client.Close()
 	return checkWithClient(ctx, client, res)
 }
 
@@ -221,18 +294,32 @@ func checkWithClient(ctx context.Context, client *ociclient.Client, res Result) 
 	return res
 }
 
-// clientOptions 根据代理配置构造 http.Client。
-func clientOptions(proxyURL string) ([]ociclient.Option, error) {
-	proxyURL = strings.TrimSpace(proxyURL)
-	if proxyURL == "" {
+// clientOptions 根据代理配置构造带 8 秒拨号、TLS 握手超时与 netguard.ProxyControl 守卫的 http.Client。
+// disableKeepAlives 为 true 时禁用长连接池，避免一次性探测客户端遗留空闲连接协程。
+func clientOptions(proxyURL string, disableKeepAlives bool) ([]ociclient.Option, error) {
+	return clientOptionsForDraft(Draft{ProxyURL: proxyURL}, disableKeepAlives)
+}
+
+func clientOptionsForDraft(d Draft, disableKeepAlives bool, guardOpts ...Option) ([]ociclient.Option, error) {
+	proxyURL := strings.TrimSpace(d.ProxyURL)
+	if proxyURL == "" && !disableKeepAlives {
 		return nil, nil
 	}
-	u, err := url.Parse(proxyURL)
-	if err != nil {
-		return nil, err
+	var transport *http.Transport
+	if proxyURL != "" {
+		u, err := url.Parse(proxyURL)
+		if err != nil {
+			return nil, err
+		}
+		if u.Host == "" {
+			return nil, i18n.Err("proxy.addr_invalid", "missing host")
+		}
+		allowPrivate, allowedNets := resolveDraftProxyGuard(d, guardOpts...)
+		transport = ociclient.NewProxyTransport(u, allowPrivate, allowedNets)
+	} else {
+		transport = ociclient.NewTransport()
 	}
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.Proxy = http.ProxyURL(u)
+	transport.DisableKeepAlives = disableKeepAlives
 	return []ociclient.Option{
 		ociclient.WithHTTPClient(&http.Client{Transport: transport, Timeout: 30 * time.Second}),
 	}, nil
@@ -241,6 +328,11 @@ func clientOptions(proxyURL string) ([]ociclient.Option, error) {
 // fillError 把 API 错误拆成"原始错误码 + 人话建议"两部分，两者都要给用户。
 func fillError(res *Result, err error) {
 	res.OK = false
+	if errors.Is(err, netguard.ErrEgressBlocked) {
+		res.ErrorCode = "ProxyEgressBlocked"
+		res.ErrorText = i18n.M("proxy.egress_blocked")
+		return
+	}
 	if apiErr, ok := ociclient.AsAPIError(err); ok {
 		res.ErrorCode = apiErr.Code
 		if res.ErrorCode == "" {
@@ -255,6 +347,9 @@ func fillError(res *Result, err error) {
 }
 
 func shortError(err error) string {
+	if errors.Is(err, netguard.ErrEgressBlocked) {
+		return i18n.M("proxy.egress_blocked")
+	}
 	if apiErr, ok := ociclient.AsAPIError(err); ok {
 		code := apiErr.Code
 		if code == "" {
@@ -294,9 +389,10 @@ func itoa(n int) string {
 	return string(buf[i:])
 }
 
-// DraftClient 用一份尚未保存的凭据建客户端，供保存前的权限自检使用。
-// 与 CheckDraft 走同样的解析与校验，失败时返回的错误可以直接展示给用户。
-func DraftClient(d Draft) (*ociclient.Client, error) {
+// DraftClient 用一份尚未保存的凭据建一次性客户端，供保存前的权限自检使用。
+// 与 CheckDraft 走同样的解析与校验；底层默认禁用 keep-alive 防止连接泄漏，
+// 调用方用完后仍可显式调用 client.Close()。
+func DraftClient(d Draft, guardOpts ...Option) (*ociclient.Client, error) {
 	key, err := ociclient.ParsePrivateKey([]byte(d.PrivateKeyPEM))
 	if err != nil {
 		return nil, err
@@ -308,9 +404,19 @@ func DraftClient(d Draft) (*ociclient.Client, error) {
 		Region:      ociclient.NormalizeRegion(d.Region),
 		PrivateKey:  key,
 	}
-	opts, err := clientOptions(d.ProxyURL)
+	opts, err := clientOptionsForDraft(d, true, guardOpts...)
 	if err != nil {
 		return nil, err
 	}
 	return ociclient.New(creds, opts...)
+}
+
+// WithDraftClient 创建临时草稿客户端执行 fn，并在退出时确保关闭底层连接。
+func WithDraftClient(d Draft, fn func(*ociclient.Client) error, guardOpts ...Option) error {
+	client, err := DraftClient(d, guardOpts...)
+	if err != nil {
+		return err
+	}
+	defer client.Close()
+	return fn(client)
 }

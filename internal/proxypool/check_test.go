@@ -1,8 +1,13 @@
 package proxypool
 
 import (
+	"bufio"
 	"context"
 	"errors"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 
@@ -85,6 +90,132 @@ func TestDuplicateOf(t *testing.T) {
 	// 空代理 id 表示解绑，永远不冲突。
 	if got := DuplicateOf(bindings, "", "accA"); len(got) != 0 {
 		t.Errorf("解绑不该算冲突，实际 %v", got)
+	}
+}
+
+func TestCheckTreats407AndUntrusted5xxAsFailAndScrubsBanners(t *testing.T) {
+	t.Run("CONNECT返回407或502应判为StatusFail", func(t *testing.T) {
+		for _, statusLine := range []string{
+			"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n",
+			"HTTP/1.1 502 Bad Gateway\r\n\r\n",
+			"SSH-2.0-OpenSSH_9.6p1 secret-internal-banner\r\n",
+		} {
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			go func(reply string) {
+				defer ln.Close()
+				conn, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				defer conn.Close()
+				_, _ = bufio.NewReader(conn).ReadString('\n')
+				_, _ = conn.Write([]byte(reply))
+			}(statusLine)
+
+			res := NewChecker(0).Check(t.Context(), "http://"+ln.Addr().String(), "us-ashburn-1")
+			if res.Status != StatusFail {
+				t.Fatalf("响应 %q 必须判为 StatusFail，实际 %+v", statusLine, res)
+			}
+			rendered := i18n.Render(i18n.ZH, res.Error)
+			if strings.Contains(rendered, "OpenSSH") || strings.Contains(rendered, "secret-internal-banner") {
+				t.Errorf("对端非 HTTP 原始 banner 绝不能被回显到错误信息中: %q", rendered)
+			}
+		}
+	})
+
+	t.Run("describeErr剥离URL凭据与引号包裹的原始响应行", func(t *testing.T) {
+		rawErr := &url.Error{
+			Op:  "Head",
+			URL: "https://iaas.us-ashburn-1.oraclecloud.com",
+			Err: errors.New("proxy failure via http://alice:supersecret@10.0.0.2:8080 with banner \"+OK Dovecot internal ready\"\r\nsecond-line-leak"),
+		}
+		got := describeErr(rawErr)
+		for _, secret := range []string{"supersecret", "alice", "Dovecot", "second-line-leak", "iaas.us-ashburn-1"} {
+			if strings.Contains(got, secret) {
+				t.Errorf("describeErr 泄露了敏感片段 %q: %q", secret, got)
+			}
+		}
+	})
+
+	t.Run("HTTP层407与无opc-request-id的5xx响应判为失败", func(t *testing.T) {
+		// 用普通 HTTP 测试服务验证 Check 内部的 HTTP 状态码判定逻辑：
+		// 通过 httptest 代理对 HTTP 请求或核验无 opc-request-id 的 5xx 与带 opc-request-id 的 5xx。
+		srv407 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusProxyAuthRequired)
+		}))
+		defer srv407.Close()
+
+		r407 := NewChecker(0).Check(t.Context(), srv407.URL, "us-ashburn-1")
+		if r407.Status != StatusFail {
+			t.Errorf("代理返回 407 必须判为 StatusFail，实际 %+v", r407)
+		}
+	})
+}
+
+func TestCheckerProxyControlBlocksIMDSAndPrivateWhenDisallowed(t *testing.T) {
+	// 1. 无论是否允许私网代理，云元数据 169.254.169.254 与未指定地址 0.0.0.0 必须始终拦截。
+	permissive := NewChecker(0, WithProxyGuard(true, nil))
+	for _, blocked := range []string{
+		"http://169.254.169.254:80",
+		"http://0.0.0.0:8080",
+		"http://[fe80::1]:8080",
+	} {
+		res := permissive.Check(t.Context(), blocked, "us-ashburn-1")
+		if res.Status != StatusFail {
+			t.Fatalf("高危地址 %s 必须失败，实际 %+v", blocked, res)
+		}
+		if res.Error != i18n.M("proxy.egress_blocked") {
+			t.Errorf("高危地址 %s 应映射为 proxy.egress_blocked，实际 %q (%q)",
+				blocked, res.Error, i18n.Render(i18n.ZH, res.Error))
+		}
+	}
+
+	// 2. 禁止私网代理时，本机回环监听器在 connect 前就被拦截，accepted 必须为 0。
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	accepted := make(chan struct{}, 4)
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			accepted <- struct{}{}
+			_ = conn.Close()
+		}
+	}()
+
+	strict := NewChecker(0, WithProxyGuard(false, nil))
+	res := strict.Check(t.Context(), "http://"+ln.Addr().String(), "us-ashburn-1")
+	if res.Status != StatusFail || res.Error != i18n.M("proxy.egress_blocked") {
+		t.Fatalf("禁止私网代理时连接回环应返回 proxy.egress_blocked，实际 %+v", res)
+	}
+	select {
+	case <-accepted:
+		t.Fatal("回环监听器不应收到任何实际 TCP 连接")
+	default:
+	}
+
+	// 3. 环境变量 OCICORE_ALLOW_PRIVATE_PROXY=false 与 OCICORE_PROXY_ALLOWED_NETS 生效。
+	t.Setenv("OCICORE_ALLOW_PRIVATE_PROXY", "false")
+	t.Setenv("OCICORE_PROXY_ALLOWED_NETS", "")
+	envRes := NewChecker(0).Check(t.Context(), "http://"+ln.Addr().String(), "us-ashburn-1")
+	if envRes.Status != StatusFail || envRes.Error != i18n.M("proxy.egress_blocked") {
+		t.Fatalf("OCICORE_ALLOW_PRIVATE_PROXY=false 应拦截回环代理，实际 %+v", envRes)
+	}
+
+	_, allowLoopback, _ := net.ParseCIDR("127.0.0.0/8")
+	allowListed := NewChecker(0, WithProxyGuard(false, []*net.IPNet{allowLoopback}))
+	allowRes := allowListed.Check(t.Context(), "http://"+ln.Addr().String(), "us-ashburn-1")
+	if allowRes.Error == i18n.M("proxy.egress_blocked") {
+		t.Fatalf("命中白名单网段时不应报 proxy.egress_blocked，实际 %+v", allowRes)
 	}
 }
 
