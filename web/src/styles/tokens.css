@@ -24,7 +24,7 @@
   --transition-color: var(--accent);
   --neutral: #6b7280;
 
-  --accent-soft: rgba(34, 211, 238, 0.1);
+  --accent-soft: color-mix(in srgb, var(--accent) 12%, transparent);
   --success-soft: rgba(16, 185, 129, 0.12);
   --warning-soft: rgba(245, 158, 11, 0.12);
   --danger-soft: rgba(239, 68, 68, 0.1);
@@ -47,7 +47,7 @@
   --shadow-2: 0 4px 12px rgba(0, 0, 0, 0.35);
   --shadow-3: 0 12px 32px rgba(0, 0, 0, 0.45);
   --shadow-4: 0 24px 64px rgba(0, 0, 0, 0.55);
-  --glow-accent: 0 0 0 1px rgba(34, 211, 238, 0.25), 0 0 24px rgba(34, 211, 238, 0.15);
+  --glow-accent: 0 0 0 1px color-mix(in srgb, var(--accent) 28%, transparent), 0 0 24px color-mix(in srgb, var(--accent) 16%, transparent);
   --glow-success: 0 0 0 1px rgba(16, 185, 129, 0.3), 0 0 32px rgba(16, 185, 129, 0.2);
   --glow-danger: 0 0 0 1px rgba(239, 68, 68, 0.3), 0 0 24px rgba(239, 68, 68, 0.18);
 }
@@ -68,14 +68,14 @@
   --text-secondary: #5a6472;
   --text-tertiary: #8a93a3;
 
-  --accent: #0891b2;
+  --accent: #0e7490;
   --success: #059669;
   --warning: #d97706;
   --danger: #dc2626;
   --info: #2563eb;
   --neutral: #9ca3af;
 
-  --accent-soft: rgba(8, 145, 178, 0.09);
+  --accent-soft: color-mix(in srgb, var(--accent) 10%, transparent);
   --success-soft: rgba(5, 150, 105, 0.1);
   --warning-soft: rgba(217, 119, 6, 0.1);
   --danger-soft: rgba(220, 38, 38, 0.08);
@@ -98,12 +98,16 @@
   --shadow-2: 0 4px 12px rgba(15, 20, 25, 0.08);
   --shadow-3: 0 12px 32px rgba(15, 20, 25, 0.1);
   --shadow-4: 0 24px 64px rgba(15, 20, 25, 0.14);
+  --glow-accent: 0 0 0 1px color-mix(in srgb, var(--accent) 26%, transparent), 0 0 20px color-mix(in srgb, var(--accent) 12%, transparent);
 }
 
-/* 可选强调色（§5.3），设置 → 外观中切换 */
+/* 可选强调色（§5.3），设置 → 外观中切换；浅色主题单独取深色阶以满足 WCAG AA >= 4.5:1 对比度 */
 :root[data-accent='sky'] { --accent: #38bdf8; }
 :root[data-accent='emerald'] { --accent: #34d399; }
 :root[data-accent='violet'] { --accent: #a78bfa; }
+:root[data-theme='light'][data-accent='sky'] { --accent: #0369a1; }
+:root[data-theme='light'][data-accent='emerald'] { --accent: #047857; }
+:root[data-theme='light'][data-accent='violet'] { --accent: #6d28d9; }
 
 :root {
   /* 全部走系统字体，不引任何外部字体（理由见 index.html）。

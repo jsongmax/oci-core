@@ -45,7 +45,7 @@ const sourceNotes = computed<CheckItem[]>(() => {
   const notes = r.policyNote ?? []
   const out: CheckItem[] = notes.length
     ? notes.map(n => ({ tone: 'warn' as const, text: n }))
-    : [{ tone: r.policy === 'ok' ? 'info' : 'warn', text: t.perm.policy[r.policy] }]
+    : [{ tone: r.policy === 'ok' ? 'info' : 'warn', text: t.perm.policy[r.policy] ?? r.policy }]
   if (r.groups.length) out.push({ tone: 'info', text: t.perm.groups(r.groups.join(', ')) })
   return out
 })

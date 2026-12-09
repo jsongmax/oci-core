@@ -38,7 +38,11 @@ async function onCopy(item: KvItem) {
       </dd>
       <dd v-else :class="{ mono: item.mono, 'is-copyable': item.copyable }"
           :style="{ color: item.tone ?? 'var(--text-primary)' }"
-          @click="onCopy(item)">{{ item.v }}</dd>
+          :role="item.copyable ? 'button' : undefined"
+          :tabindex="item.copyable ? 0 : undefined"
+          @click="onCopy(item)"
+          @keydown.enter.prevent="onCopy(item)"
+          @keydown.space.prevent="onCopy(item)">{{ item.v }}</dd>
     </template>
   </dl>
 </template>
@@ -52,7 +56,7 @@ dt, dd {
 dt { color: var(--text-secondary); }
 dt.has-title { cursor: help; }
 dd.is-copyable { cursor: copy; }
-dd.is-copyable:hover { color: var(--accent); }
+dd.is-copyable:hover, dd.is-copyable:focus-visible { color: var(--accent); outline: none; }
 dd a { color: var(--accent); text-decoration: none; }
 dd a:hover { text-decoration: underline; }
 /* 行内操作（比如 IPv6 地址旁的「移除」）：值与按钮各占一端 */

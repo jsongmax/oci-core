@@ -19,7 +19,7 @@ import CheckList from '@/components/CheckList.vue'
 import SwitchRow from '@/components/SwitchRow.vue'
 import SkeletonRows from '@/components/SkeletonRows.vue'
 import { ALWAYS_FREE } from '@/lib/freetier'
-import { LIFECYCLE } from '@/lib/lifecycle'
+import { getLifecycleMeta } from '@/lib/lifecycle'
 import { dateText } from '@/lib/adapt'
 
 /** detached：引导卷已分离（或分离后删掉了）。Oracle 只能替换挂着的引导卷。 */
@@ -215,7 +215,7 @@ const checks = computed(() => {
     items.push({ tone: 'fail', text: t.bootVol.replaceNoRoom(sizeGb.value, blockRoom.value, sizeGb.value - blockRoom.value) })
   }
   if (!stable.value) {
-    items.push({ tone: 'fail', text: t.bootVol.replaceTransitional(LIFECYCLE[props.instance.state].label) })
+    items.push({ tone: 'fail', text: t.bootVol.replaceTransitional(getLifecycleMeta(props.instance.state).label) })
   } else if (props.instance.state === 'RUNNING') {
     items.push({ tone: 'warn', text: t.bootVol.replaceRunning })
   }

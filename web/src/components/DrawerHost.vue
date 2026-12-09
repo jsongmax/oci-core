@@ -1,9 +1,11 @@
 <script setup lang="ts">
+import { defineAsyncComponent } from 'vue'
 import { useStore } from '@/store'
-import InstanceDrawer from '@/views/drawers/InstanceDrawer.vue'
-import AccountDrawer from '@/views/drawers/AccountDrawer.vue'
-import AddAccountDrawer from '@/views/drawers/AddAccountDrawer.vue'
-import CreateInstanceDrawer from '@/views/drawers/CreateInstanceDrawer.vue'
+
+const InstanceDrawer = defineAsyncComponent(() => import('@/views/drawers/InstanceDrawer.vue'))
+const AccountDrawer = defineAsyncComponent(() => import('@/views/drawers/AccountDrawer.vue'))
+const AddAccountDrawer = defineAsyncComponent(() => import('@/views/drawers/AddAccountDrawer.vue'))
+const CreateInstanceDrawer = defineAsyncComponent(() => import('@/views/drawers/CreateInstanceDrawer.vue'))
 
 const { state } = useStore()
 </script>

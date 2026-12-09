@@ -32,6 +32,7 @@ button, input, textarea, select { font-family: inherit; }
 .t-3xl { font-size: 32px; line-height: 40px; }
 .t-4xl { font-size: 40px; line-height: 48px; }
 .dim { color: var(--text-secondary); }
+.dim-2 { color: var(--text-secondary); }
 .dim-3 { color: var(--text-tertiary); }
 
 .card {
@@ -63,6 +64,7 @@ button, input, textarea, select { font-family: inherit; }
 .btn--warning { border-color: var(--warning); color: var(--warning); }
 .btn--ghost { border-color: transparent; color: var(--text-secondary); }
 .btn--sm { height: 30px; padding: 0 12px; font-size: 12px; }
+.btn--xs { height: 24px; padding: 0 9px; font-size: 11px; border-radius: var(--radius-sm); }
 .btn[disabled], .btn.is-disabled { opacity: 0.45; cursor: not-allowed; }
 
 .icon-btn {

@@ -1,13 +1,15 @@
 <script setup lang="ts">
 /** §6.5 危险操作三级门槛：L2 确认（取消为主按钮），L3 输名确认 */
 import { t } from '@/i18n'
-import { computed, ref, watch } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 import { useStore } from '@/store'
+import { useOverlayStack } from '@/composables/useOverlayStack'
 
 const { state } = useStore()
 const typed = ref('')
-
-watch(() => state.confirm, () => { typed.value = '' })
+const dlgRef = ref<HTMLElement | null>(null)
+const cancelBtn = ref<HTMLButtonElement | null>(null)
+const nounInput = ref<HTMLInputElement | null>(null)
 
 const req = computed(() => state.confirm)
 const isL3 = computed(() => req.value?.level === 3)
@@ -24,12 +26,27 @@ function commit() {
   close()
   fn()
 }
+
+watch(req, async (r) => {
+  typed.value = ''
+  if (r) {
+    await nextTick()
+    ;(r.level === 3 ? nounInput.value : cancelBtn.value)?.focus()
+  }
+}, { immediate: true })
+
+useOverlayStack({
+  active: () => !!req.value,
+  getContainer: () => dlgRef.value,
+  onEscape: close,
+  trapFocus: true
+})
 </script>
 
 <template>
   <Transition name="scrim">
-    <div v-if="req" class="scrim" role="dialog" aria-modal="true" @keydown.esc="close">
-      <div class="dlg" :class="{ 'dlg--l3': isL3 }">
+    <div v-if="req" class="scrim" role="dialog" aria-modal="true" @click.self="close">
+      <div ref="dlgRef" class="dlg" :class="{ 'dlg--l3': isL3 }">
         <h2 class="dlg__title">{{ req.title }}</h2>
         <p class="dlg__body">{{ req.body }}</p>
 
@@ -43,13 +60,14 @@ function commit() {
           <label class="dlg__label" for="confirm-noun">
             {{ t.ui.typeToConfirmBefore }}{{ req.nounLabel }} <span class="mono dlg__noun">{{ req.noun }}</span> {{ t.ui.typeToConfirmAfter }}
           </label>
-          <input id="confirm-noun" v-model="typed" class="input mono dlg__input"
-                 :class="{ 'is-match': canConfirm }" :placeholder="req.noun" autocomplete="off" />
+          <input id="confirm-noun" ref="nounInput" v-model="typed" class="input mono dlg__input"
+                 :class="{ 'is-match': canConfirm }" :placeholder="req.noun" autocomplete="off"
+                 @keydown.enter.prevent="commit" />
         </template>
 
         <footer class="dlg__foot">
           <!-- L2：取消是主按钮；L3 确认按钮不得是默认焦点（§10.2） -->
-          <button class="btn" :class="{ 'btn--primary': req.level === 2 }" @click="close">{{ t.common.cancel }}</button>
+          <button ref="cancelBtn" class="btn" :class="{ 'btn--primary': req.level === 2 }" @click="close">{{ t.common.cancel }}</button>
           <button class="btn" :class="isL3 ? 'btn--danger-solid' : 'btn--warning'"
                   :disabled="!canConfirm" @click="commit">{{ req.okLabel }}</button>
         </footer>

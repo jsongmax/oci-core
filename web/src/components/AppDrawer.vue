@@ -1,25 +1,19 @@
 <script setup lang="ts">
 /** §5.5 抽屉宽度：窄 520 / 宽 720；1024–1279 收至 480（§9） */
-import { onMounted, onUnmounted, ref } from 'vue'
+import { ref } from 'vue'
+import { useOverlayStack } from '@/composables/useOverlayStack'
 
 const props = withDefaults(defineProps<{ width?: 'narrow' | 'wide' }>(), { width: 'wide' })
 const emit = defineEmits<{ close: [] }>()
 const root = ref<HTMLElement | null>(null)
 
-/** 焦点陷阱 + Esc 关闭（§10.2） */
-function onKey(e: KeyboardEvent) {
-  if (e.key === 'Escape') { emit('close'); return }
-  if (e.key !== 'Tab' || !root.value) return
-  const nodes = root.value.querySelectorAll<HTMLElement>(
-    'a[href], button:not([disabled]), input, textarea, select, [tabindex]:not([tabindex="-1"])'
-  )
-  if (!nodes.length) return
-  const first = nodes[0], last = nodes[nodes.length - 1]
-  if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus() }
-  if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus() }
-}
-onMounted(() => window.addEventListener('keydown', onKey))
-onUnmounted(() => window.removeEventListener('keydown', onKey))
+/** 焦点陷阱 + Esc 关闭（§10.2）：经全局浮层栈协调，避免被上层确认框误触发 */
+useOverlayStack({
+  active: () => true,
+  getContainer: () => root.value,
+  onEscape: () => emit('close'),
+  trapFocus: true
+})
 </script>
 
 <template>

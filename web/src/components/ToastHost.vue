@@ -33,7 +33,7 @@ async function onCopy() {
       </div>
       <p v-if="state.toast.body" class="toast__body">{{ state.toast.body }}</p>
       <button v-if="state.toast.command" class="toast__cmd" @click="onCopy">
-        <span class="mono">{{ state.toast.command }}</span>
+        <span class="mono">{{ state.toast.commandDisplay ?? state.toast.command }}</span>
         <span class="toast__cmd-action">{{ copied ? t.ui.copied : t.common.copy }}</span>
       </button>
       <RouterLink v-if="state.toast.link" :to="state.toast.link.to" class="toast__link" @click="dismissToast()">

@@ -6,10 +6,12 @@
 import { t } from '@/i18n'
 import { computed, nextTick, ref, watch } from 'vue'
 import { useStore } from '@/store'
+import { useOverlayStack } from '@/composables/useOverlayStack'
 
 const { state } = useStore()
 const code = ref('')
 const input = ref<HTMLInputElement | null>(null)
+const dlgRef = ref<HTMLElement | null>(null)
 
 const req = computed(() => state.dangerPrompt)
 const valid = computed(() => /^\d{6}$/.test(code.value))
@@ -20,7 +22,7 @@ watch(req, async (r) => {
     await nextTick()
     input.value?.focus()
   }
-})
+}, { immediate: true })
 
 function cancel() { req.value?.resolve(null) }
 function onPaste(e: ClipboardEvent) {
@@ -30,13 +32,20 @@ function submit() {
   if (!req.value || !valid.value) return
   req.value.resolve(code.value)
 }
+
+useOverlayStack({
+  active: () => !!req.value,
+  getContainer: () => dlgRef.value,
+  onEscape: cancel,
+  trapFocus: true
+})
 </script>
 
 <template>
   <Transition name="scrim">
     <div v-if="req" class="scrim" role="dialog" aria-modal="true" aria-labelledby="danger-totp-title"
-         @keydown.esc="cancel">
-      <form class="dlg" @submit.prevent="submit">
+         @click.self="cancel">
+      <form ref="dlgRef" class="dlg" @submit.prevent="submit">
         <h2 id="danger-totp-title" class="dlg__title">{{ t.ui.totpTitle }}</h2>
         <p class="dlg__body">{{ t.ui.totpBody(req.message) }}</p>
         <label class="dlg__label" for="danger-totp-code">{{ t.ui.totpCode }}</label>

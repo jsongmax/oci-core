@@ -1,9 +1,10 @@
 <script setup lang="ts">
 /** §3.3 全局搜索：跨账号搜实例名 / OCID / IP / 账号别名，结果带身份色条 */
 import { t } from '@/i18n'
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { useStore } from '@/store'
+import { useOverlayStack } from '@/composables/useOverlayStack'
 import MaskedText from '@/components/MaskedText.vue'
 import { acctColor } from '@/lib/format'
 
@@ -11,34 +12,77 @@ const router = useRouter()
 const { state, accountById, openDrawer } = useStore()
 const query = ref('')
 const input = ref<HTMLInputElement | null>(null)
+const palRef = ref<HTMLElement | null>(null)
+const bodyRef = ref<HTMLElement | null>(null)
+const activeIndex = ref(0)
 
-function onKey(e: KeyboardEvent) {
-  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
-    e.preventDefault()
-    state.paletteOpen = true
-  }
-  if (e.key === 'Escape') state.paletteOpen = false
-}
-onMounted(() => window.addEventListener('keydown', onKey))
-onUnmounted(() => window.removeEventListener('keydown', onKey))
-watch(() => state.paletteOpen, open => {
-  if (open) requestAnimationFrame(() => input.value?.focus())
-  else query.value = ''
+useOverlayStack({
+  active: () => state.paletteOpen,
+  getContainer: () => palRef.value,
+  onEscape: () => { state.paletteOpen = false },
+  trapFocus: true
 })
 
+watch(() => state.paletteOpen, open => {
+  activeIndex.value = 0
+  if (open) requestAnimationFrame(() => input.value?.focus())
+  else query.value = ''
+}, { immediate: true })
+
 const q = computed(() => query.value.trim().toLowerCase())
+watch(q, () => { activeIndex.value = 0 })
+
 const instanceHits = computed(() => {
   const list = state.instances.filter(i =>
     // 用完整 OCID 而不是 ocidTail：搜索框上写着"OCID"，粘贴一整条
     // ocid1.instance.oc1... 却搜不到——尾巴装不下整条 OCID。
-    !q.value || `${i.name}${i.publicIp}${i.privateIp}${i.ipv6.join(" ")}${i.id}`.toLowerCase().includes(q.value))
+    !q.value || `${i.name}${i.publicIp}${i.privateIp}${i.ipv6.join(' ')}${i.id}`.toLowerCase().includes(q.value))
   return list.slice(0, 6)
 })
 const accountHits = computed(() => {
   const list = state.accounts.filter(a =>
-    !q.value || `${a.alias}${a.code}${a.email}${a.tenancyTail}`.toLowerCase().includes(q.value))
+    !q.value || `${a.alias}${a.code}${a.email}${a.tenancyOcid}${a.tenancyTail}`.toLowerCase().includes(q.value))
   return list.slice(0, 4)
 })
+
+const flatHits = computed(() => [
+  ...instanceHits.value.map(i => ({ kind: 'instance' as const, id: i.id })),
+  ...accountHits.value.map(a => ({ kind: 'account' as const, id: a.id }))
+])
+
+function scrollActiveIntoView() {
+  void nextTick(() => {
+    const activeEl = bodyRef.value?.querySelector<HTMLElement>('.pal__row.is-active')
+    activeEl?.scrollIntoView({ block: 'nearest' })
+  })
+}
+
+function onPaletteKeydown(e: KeyboardEvent) {
+  const total = flatHits.value.length
+  if (e.key === 'ArrowDown') {
+    e.preventDefault()
+    if (total > 0) {
+      activeIndex.value = (activeIndex.value + 1) % total
+      scrollActiveIntoView()
+    }
+    return
+  }
+  if (e.key === 'ArrowUp') {
+    e.preventDefault()
+    if (total > 0) {
+      activeIndex.value = (activeIndex.value - 1 + total) % total
+      scrollActiveIntoView()
+    }
+    return
+  }
+  if (e.key === 'Enter' && document.activeElement === input.value) {
+    const hit = flatHits.value[activeIndex.value]
+    if (!hit) return
+    e.preventDefault()
+    if (hit.kind === 'instance') goInstance(hit.id)
+    else goAccount(hit.id)
+  }
+}
 
 function goInstance(id: string) {
   state.paletteOpen = false
@@ -53,17 +97,21 @@ function goAccount(id: string) {
 <template>
   <Transition name="scrim">
     <div v-if="state.paletteOpen" class="scrim" @click.self="state.paletteOpen = false">
-      <div class="pal" role="dialog" aria-modal="true" :aria-label="t.ui.paletteLabel">
+      <div ref="palRef" class="pal" role="dialog" aria-modal="true" :aria-label="t.ui.paletteLabel"
+           @keydown="onPaletteKeydown">
         <div class="pal__head">
           <span class="dim-3">⌕</span>
           <input ref="input" v-model="query" class="pal__input" :placeholder="t.ui.palettePlaceholder" />
           <span class="pal__kbd mono">ESC</span>
           <button type="button" class="pal__close" :aria-label="t.common.close" @click="state.paletteOpen = false">✕</button>
         </div>
-        <div class="pal__body">
+        <div ref="bodyRef" class="pal__body" role="listbox">
           <template v-if="instanceHits.length">
             <p class="pal__group">{{ t.ui.paletteInstances }}</p>
-            <button v-for="i in instanceHits" :key="i.id" class="pal__row" @click="goInstance(i.id)">
+            <button v-for="(i, idx) in instanceHits" :key="i.id" type="button" role="option"
+                    class="pal__row" :class="{ 'is-active': activeIndex === idx }"
+                    :aria-selected="activeIndex === idx"
+                    @mouseenter="activeIndex = idx" @click="goInstance(i.id)">
               <span class="pal__bar" :style="{ background: acctColor(accountById(i.accountId).colorIndex) }" />
               <span class="pal__title">{{ i.name }}</span>
               <span class="pal__sub mono"><MaskedText :value="i.publicIp" kind="ip" /></span>
@@ -74,10 +122,13 @@ function goAccount(id: string) {
           </template>
           <template v-if="accountHits.length">
             <p class="pal__group">{{ t.ui.paletteAccounts }}</p>
-            <button v-for="a in accountHits" :key="a.id" class="pal__row" @click="goAccount(a.id)">
+            <button v-for="(a, idx) in accountHits" :key="a.id" type="button" role="option"
+                    class="pal__row" :class="{ 'is-active': activeIndex === instanceHits.length + idx }"
+                    :aria-selected="activeIndex === instanceHits.length + idx"
+                    @mouseenter="activeIndex = instanceHits.length + idx" @click="goAccount(a.id)">
               <span class="pal__bar" :style="{ background: acctColor(a.colorIndex) }" />
               <span class="pal__title">{{ a.alias }}</span>
-              <span class="pal__sub mono">ocid1…<MaskedText :value="a.tenancyTail" /></span>
+              <span class="pal__sub mono"><MaskedText :value="a.tenancyOcid || `ocid1…${a.tenancyTail}`" kind="ocid" /></span>
               <span class="pal__code mono" :style="{ color: acctColor(a.colorIndex) }">{{ a.code }}</span>
             </button>
           </template>
@@ -114,7 +165,7 @@ function goAccount(id: string) {
   display: flex; align-items: center; gap: 12px; width: 100%; min-height: 40px; padding: 6px 10px;
   border: 0; border-radius: var(--radius-sm); background: transparent; color: var(--text-primary); cursor: pointer; text-align: left;
 }
-.pal__row:hover { background: var(--bg-hover); }
+.pal__row:hover, .pal__row.is-active { background: var(--bg-hover); }
 .pal__bar { width: 3px; height: 22px; border-radius: var(--radius-full); flex: 0 0 auto; }
 .pal__title { font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .pal__sub { font-size: 11px; color: var(--text-tertiary); flex: 1 1 auto; min-width: 0; text-align: left; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

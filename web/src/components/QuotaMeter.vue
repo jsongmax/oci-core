@@ -44,7 +44,8 @@ const over = computed(() =>
       <span class="meter__value mono">{{ used }}{{ unit ?? '' }} · {{ t.ui.unlimited }}</span>
     </template>
     <template v-else>
-      <span class="meter__track"><span class="meter__fill" :style="{ width }" /></span>
+      <span class="meter__track" role="progressbar" :aria-label="label"
+            :aria-valuenow="used" :aria-valuemin="0" :aria-valuemax="limit"><span class="meter__fill" :style="{ width }" /></span>
       <span class="meter__value mono">{{ used }} / {{ limit }}{{ unit ?? '' }}<template v-if="over">{{ t.ui.over(over) }}</template><template v-else-if="full">{{ fullOk ? t.ui.usedUp : t.ui.full }}</template></span>
     </template>
   </div>

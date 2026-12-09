@@ -12,6 +12,7 @@
  */
 import { t } from '@/i18n'
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { useOverlayStack } from '@/composables/useOverlayStack'
 
 export interface SelectOption {
   value: string
@@ -89,11 +90,6 @@ function pick(value: string) {
 
 function onKeydown(e: KeyboardEvent) {
   if (!open.value) return
-  if (e.key === 'Escape') {
-    open.value = false
-    triggerEl.value?.focus()
-    return
-  }
   if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
     e.preventDefault()
     const step = e.key === 'ArrowDown' ? 1 : -1
@@ -114,6 +110,16 @@ function onKeydown(e: KeyboardEvent) {
 function onViewportChange() {
   if (open.value) place()
 }
+
+useOverlayStack({
+  active: open,
+  onEscape: () => {
+    open.value = false
+    triggerEl.value?.focus()
+  },
+  trapFocus: false,
+  restoreFocus: false
+})
 
 watch(open, isOpen => {
   const fn = isOpen ? window.addEventListener : window.removeEventListener

@@ -108,6 +108,8 @@ const keyword = ref('')
 const onlyWrite = ref(false)
 const onlyError = ref(false)
 const descOrder = ref(false)
+const PAGE_SIZE = 50
+const page = ref(1)
 const expanded = ref<Set<string>>(new Set())
 /** 隐私模式下已单独临时展开原始 JSON 的事件 ID；重新开启隐私模式（revealEpoch 变化）时自动清空 */
 const revealedJson = ref<Set<string>>(new Set())
@@ -176,7 +178,7 @@ async function loadAccountMeta(id: string) {
     regions.value = sorted
     const home = sorted.find(r => r.isHomeRegion)
     homeRegion.value = home?.regionName ?? ''
-    region.value = home?.regionName ?? sorted[0].regionName
+    region.value = home?.regionName ?? sorted[0]?.regionName ?? ''
   } else {
     const fallback = (acct?.regions ?? []).map((name, idx) => ({ regionName: name, isHomeRegion: idx === 0 }))
     regions.value = fallback
@@ -191,7 +193,7 @@ async function loadAccountMeta(id: string) {
     const defId = compRes.value.defaultCompartmentId
     const matchedDefault = defId ? list.find(c => c.id === defId) : undefined
     const root = list.find(c => c.isRoot)
-    compartmentId.value = matchedDefault?.id ?? root?.id ?? list[0].id
+    compartmentId.value = matchedDefault?.id ?? root?.id ?? list[0]?.id ?? ''
   } else {
     compartments.value = []
     compartmentId.value = ''
@@ -311,6 +313,7 @@ async function loadEvents(append = false) {
       events.value = merged
     } else {
       events.value = incoming
+      page.value = 1
       expanded.value = new Set()
       revealedJson.value = new Set()
     }
@@ -441,6 +444,21 @@ const filteredEvents = computed(() => {
   return descOrder.value ? [...list].reverse() : list
 })
 
+const totalPages = computed(() => Math.max(1, Math.ceil(filteredEvents.value.length / PAGE_SIZE)))
+
+const pagedEvents = computed(() => {
+  const start = (page.value - 1) * PAGE_SIZE
+  return filteredEvents.value.slice(start, start + PAGE_SIZE)
+})
+
+watch([keyword, onlyWrite, onlyError, descOrder], () => {
+  page.value = 1
+})
+
+watch(totalPages, maxPage => {
+  if (page.value > maxPage) page.value = maxPage
+})
+
 const PERM_OCI_CODES = new Set(['NotAuthorizedOrNotFound', 'NotAuthorized', 'NotFound'])
 
 const isPermissionError = computed(() => {
@@ -521,9 +539,10 @@ watch(() => state.revealEpoch, () => {
 })
 
 watch(usableAccounts, list => {
-  if (!accountId.value && list.length > 0) {
-    accountId.value = list[0].id
-    void loadAccountMeta(accountId.value)
+  const first = list[0]
+  if (!accountId.value && first) {
+    accountId.value = first.id
+    void loadAccountMeta(first.id)
   }
 })
 
@@ -752,7 +771,7 @@ onMounted(() => {
           <span class="ca-col-ip">{{ t.cloudAudit.colIp }}</span>
         </div>
 
-        <div v-for="ev in filteredEvents" :key="ev.eventId" class="ca-entry"
+        <div v-for="ev in pagedEvents" :key="ev.eventId" class="ca-entry"
              :class="{ 'is-open': expanded.has(ev.eventId), 'is-err': ev.isError }">
           <div role="button" tabindex="0" class="ca-row ca-cols"
                :aria-expanded="expanded.has(ev.eventId)"
@@ -925,6 +944,15 @@ onMounted(() => {
 
         <!-- 分页底栏 -->
         <div class="ca-more">
+          <div v-if="totalPages > 1" class="ca-pager">
+            <button type="button" class="btn btn--sm" :disabled="page <= 1" @click="page--">
+              {{ t.cloudAudit.prevPage }}
+            </button>
+            <span class="mono t-xs dim">{{ t.cloudAudit.pageInfo(page, totalPages) }}</span>
+            <button type="button" class="btn btn--sm" :disabled="page >= totalPages" @click="page++">
+              {{ t.cloudAudit.nextPage }}
+            </button>
+          </div>
           <button v-if="hasMore" class="btn btn--sm" :disabled="loadingMore || loading" @click="loadEvents(true)">
             <span v-if="loadingMore" class="btn-spin" aria-hidden="true" />
             {{ loadingMore ? t.cloudAudit.loadingMore : t.cloudAudit.loadMore }}
@@ -1267,8 +1295,13 @@ onMounted(() => {
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
   padding: 14px 16px;
+}
+.ca-pager {
+  display: flex;
+  align-items: center;
+  gap: 10px;
 }
 .ca-notice { text-align: center; }
 

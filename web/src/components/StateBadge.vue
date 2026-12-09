@@ -3,10 +3,10 @@
 import { t } from '@/i18n'
 import { computed } from 'vue'
 import type { LifecycleState } from '@/types'
-import { LIFECYCLE } from '@/lib/lifecycle'
+import { getLifecycleMeta } from '@/lib/lifecycle'
 
 const props = withDefaults(defineProps<{
-  state: LifecycleState
+  state: LifecycleState | string
   anomaly?: boolean
   /** 刚落定 → ease-spring 弹性回弹 */
   settled?: boolean
@@ -14,7 +14,7 @@ const props = withDefaults(defineProps<{
   staticDot?: boolean
 }>(), { anomaly: false, settled: false, staticDot: false })
 
-const meta = computed(() => LIFECYCLE[props.state])
+const meta = computed(() => getLifecycleMeta(props.state))
 const pulsing = computed(() => meta.value.transitional && !props.staticDot)
 </script>
 

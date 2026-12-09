@@ -6,12 +6,13 @@ import { useStore } from '@/store'
 import { isTransitional } from '@/lib/lifecycle'
 import type { Instance } from '@/types'
 import { copy } from '@/lib/format'
+import { mask } from '@/lib/mask'
 import ActionIcon from '@/components/ActionIcon.vue'
 
 const props = defineProps<{ instance: Instance }>()
 const {
-  state, options, ask, toast, toastError, openDrawer, trackJob,
-  start, stop, restart, terminate
+  state, ask, toast, toastError, openDrawer, trackJob,
+  start, stop, restart, requestForceRestart, terminate
 } = useStore()
 
 const menuOpen = ref(false)
@@ -88,33 +89,28 @@ onBeforeUnmount(() => {
   window.removeEventListener('keydown', onKeydown)
 })
 const busy = computed(() => !!props.instance.busy)
-/** 过渡期间禁用该行所有操作按钮（§6.3 硬规则 2） */
-const locked = computed(() => isTransitional(props.instance.state))
+/** 过渡期间或请求在途时禁用该行所有操作按钮（§6.3 硬规则 2） */
+const locked = computed(() => isTransitional(props.instance.state) || busy.value)
 
 function forceRestart() {
-  const i = props.instance
-  // 强制重启走后端的 RESET（带 force），与软重启是两个不同的操作。
-  const run = () => useStore().forceRestart(i.id)
-  if (!options.confirmForceRestart) return run()
-  ask({
-    level: 2, title: t.rowActions.forceRebootTitle(i.name),
-    body: t.rowActions.forceRebootBody,
-    okLabel: t.rowActions.forceReboot, onConfirm: run
-  })
+  requestForceRestart(props.instance.id)
 }
 
 const hasPublicIp = computed(() => !!props.instance.publicIp && props.instance.publicIp !== '—')
 
+const shownIp = (ip: string) => (ip && ip !== '—' && state.privacyMode ? mask(ip, 'ip') : ip)
+
 function copySsh() {
   const cmd = `ssh ${props.instance.sshUser}@${props.instance.publicIp}`
-  copy(cmd).then(() => toast({ tone: 'accent', title: t.rowActions.sshCopied, body: cmd }))
+  const shown = `ssh ${props.instance.sshUser}@${shownIp(props.instance.publicIp)}`
+  copy(cmd).then(() => toast({ tone: 'accent', title: t.rowActions.sshCopied, body: shown }))
 }
 
 function changeIp() {
   const i = props.instance
   ask({
     level: 2, title: t.rowActions.changeIpTitle(i.name),
-    body: t.rowActions.changeIpBody(i.publicIp),
+    body: t.rowActions.changeIpBody(shownIp(i.publicIp)),
     okLabel: t.rowActions.changeIp,
     onConfirm: async () => {
       try {
@@ -148,7 +144,7 @@ function askTerminate() {
     losses: [
       t.rowActions.lossInstance,
       t.rowActions.lossBoot(i.name, i.bootGb),
-      t.rowActions.lossIp(i.publicIp)
+      t.rowActions.lossIp(shownIp(i.publicIp))
     ],
     okLabel: t.rowActions.terminatePermanently,
     onConfirm: () => terminate(i.id)
@@ -167,7 +163,8 @@ function askTerminate() {
     <button v-else class="icon-btn" :disabled="locked" :title="t.rowActions.stop" :aria-label="t.rowActions.stop" @click="stop(instance.id)">
       <span :class="{ 'is-spinning': busy }"><ActionIcon name="power" /></span>
     </button>
-    <button class="icon-btn" :disabled="locked" :title="t.rowActions.softReboot" :aria-label="t.rowActions.softReboot" @click="restart(instance.id)">
+    <button class="icon-btn" :disabled="locked || instance.state !== 'RUNNING'"
+            :title="t.rowActions.softReboot" :aria-label="t.rowActions.softReboot" @click="restart(instance.id)">
       <ActionIcon name="restart" />
     </button>
     <button class="icon-btn" :disabled="!hasPublicIp"
@@ -190,7 +187,7 @@ function askTerminate() {
         {{ t.rowActions.changeShape }}<span v-if="instance.state === 'RUNNING'" class="acts__hint">{{ t.rowActions.willReboot }}</span>
       </button>
       <hr />
-      <button role="menuitem" class="is-warning" :disabled="locked" @click="menuOpen = false; forceRestart()">
+      <button role="menuitem" class="is-warning" :disabled="locked || instance.state !== 'RUNNING'" @click="menuOpen = false; forceRestart()">
         {{ t.rowActions.forceReboot }}<span class="acts__hint">L2</span>
       </button>
       <button role="menuitem" class="is-warning" :disabled="locked" @click="menuOpen = false; changeIp()">

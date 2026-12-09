@@ -132,7 +132,8 @@ async function doLogout() {
       </button>
     </div>
 
-    <button v-if="transitioning.length" class="top__transitions" @click="router.push('/instances')">
+    <button v-if="transitioning.length" class="top__transitions"
+            @click="state.stateFilter = 'transition'; router.push('/instances')">
       <span class="top__pulse"><span /></span>
       <span class="mono">{{ transitioning.length }}</span>
       <span class="top__trans-label">{{ t.ui.transitioning }}</span>

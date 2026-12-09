@@ -5,8 +5,9 @@
  * 和 SelectMenu 一样 Teleport 到 body：所在的 toolbar 有 overflow 裁剪，
  * 面板留在原地会被切掉一半。定位用 fixed + 手算坐标，滚动和缩放时重算。
  */
-import { t } from '@/i18n'
-import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { locale, t } from '@/i18n'
+import { computed, nextTick, onBeforeUnmount, ref } from 'vue'
+import { useOverlayStack } from '@/composables/useOverlayStack'
 import type { ColumnState } from '@/lib/columns'
 
 const props = defineProps<{ columns: ColumnState }>()
@@ -65,21 +66,14 @@ onBeforeUnmount(() => {
   window.removeEventListener('resize', onScroll)
 })
 
-watch(open, v => {
-  if (!v) return
-  const onKey = (e: KeyboardEvent) => {
-    if (e.key === 'Escape') {
-      open.value = false
-      triggerEl.value?.focus()
-    }
-  }
-  document.addEventListener('keydown', onKey)
-  const stop = watch(open, nv => {
-    if (!nv) {
-      document.removeEventListener('keydown', onKey)
-      stop()
-    }
-  })
+useOverlayStack({
+  active: open,
+  onEscape: () => {
+    open.value = false
+    triggerEl.value?.focus()
+  },
+  trapFocus: false,
+  restoreFocus: false
 })
 </script>
 
@@ -112,7 +106,7 @@ watch(open, v => {
 
         <!-- 勾了却没出现的列必须解释，否则看起来就是开关失灵 -->
         <p v-if="columns.suppressed.value.length" class="cp__note t-2xs dim-3">
-          {{ columns.suppressed.value.map(c => c.label).join('、') }}
+          {{ columns.suppressed.value.map(c => c.label).join(locale === 'zh-CN' ? '、' : ', ') }}
           {{ t.ui.columnsHiddenNarrow }}
         </p>
 

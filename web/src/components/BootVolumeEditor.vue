@@ -77,7 +77,7 @@ const isArm = computed(() => props.instance.shape.includes('A1.Flex'))
 /** 突发档位。规格不支持时只有「不突发」一项，界面不显示这个选项。 */
 const baseline = ref(props.instance.baseline)
 const burstOptions = computed(() => [{ label: '', options: baselineOptions(shapeMeta.value?.baselineOcpuUtilizations) }])
-const canBurst = computed(() => burstOptions.value[0].options.length > 1)
+const canBurst = computed(() => (burstOptions.value[0]?.options.length ?? 0) > 1)
 
 const maxOcpu = computed(() => {
   const shapeMax = shapeMeta.value?.ocpuOptions?.max ?? 4
@@ -271,7 +271,7 @@ function applyShape() {
   ask({
     level: 2,
     title: t.bootVol.editShapeTitle(props.instance.name),
-    body: `${props.instance.ocpu} OCPU / ${props.instance.memGb} GB → ${ocpu.value} OCPU / ${mem.value} GB。` +
+    body: `${props.instance.ocpu} OCPU / ${props.instance.memGb} GB → ${ocpu.value} OCPU / ${mem.value} GB. ` +
       (running.value
         ? t.bootVol.shapeRunning
         : t.bootVol.shapeStopped),
