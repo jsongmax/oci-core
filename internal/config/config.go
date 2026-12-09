@@ -6,6 +6,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -21,12 +22,20 @@ type Config struct {
 	// 便于前端开发期用真实后端调试而不必每次重新编译 Go。
 	StaticDir string
 
-	// DataDir 存放 SQLite 数据库与主密钥文件。
+	// DataDir 存放 SQLite 数据库与（未单独分离时的）主密钥文件。
 	DataDir string
 
 	// MasterKeyHex 从环境变量直接注入主密钥（十六进制）。
-	// 留空则退回到 DataDir 下的密钥文件，文件不存在时自动生成。
+	// 留空则退回到 MasterKeyFile 或 DataDir 下的密钥文件，文件不存在时自动生成。
 	MasterKeyHex string
+
+	// MasterKeyFile 指定独立于 DataDir 的主密钥文件路径（OCICORE_MASTER_KEY_FILE），
+	// 便于将主密钥放在数据库卷之外的受限挂载点。
+	MasterKeyFile string
+
+	// SetupToken 是首次初始化引导令牌（OCICORE_SETUP_TOKEN）。
+	// 非空或监听非回环地址时，完成首次设置必须一并提交该令牌。
+	SetupToken string
 
 	// SessionTTL 是会话有效期，每次请求滑动续期。
 	SessionTTL time.Duration
@@ -35,9 +44,23 @@ type Config struct {
 	// 只有确实部署在反向代理之后才应开启，否则客户端可以伪造来源 IP 绕过登录限流。
 	TrustProxyHeaders bool
 
-	// NotifyAllowedNets 是通知 webhook 额外允许访问的网段。
+	// NotifyAllowedNets 是通知 webhook / SMTP 额外允许访问的网段。
 	// 默认禁止通知请求访问回环、内网与链路本地地址，确需推到内网服务时在这里显式放行。
 	NotifyAllowedNets []netip.Prefix
+
+	// AllowPrivateProxy 决定代理池拨号是否允许连接回环、RFC1918 私网与 CGNAT 地址。
+	// 未显式配置 OCICORE_ALLOW_PRIVATE_PROXY 时：仅监听回环时默认为 true（兼容本机 Clash/v2ray），
+	// 监听公网/非回环时默认为 false（防面板会话借代理池探测宿主机内网）。
+	AllowPrivateProxy bool
+
+	// ProxyAllowedNets 在 AllowPrivateProxy 为 false 时显式放行指定的内网代理网段。
+	ProxyAllowedNets []netip.Prefix
+
+	// LogLevel 控制全局结构化日志级别（debug / info / warn / error），默认 info。
+	LogLevel string
+
+	// LogFormat 控制全局结构化日志格式（text / json），默认 text。
+	LogFormat string
 }
 
 // DBPath 返回数据库文件路径。
@@ -47,8 +70,31 @@ type Config struct {
 // 迁移出错都可能让人打不开自己的账号。
 func (c Config) DBPath() string { return filepath.Join(c.DataDir, "oci-tools.db") }
 
-// MasterKeyPath 返回主密钥文件路径。
-func (c Config) MasterKeyPath() string { return filepath.Join(c.DataDir, "master.key") }
+// MasterKeyPath 返回主密钥文件路径。优先采用显式配置的 MasterKeyFile。
+func (c Config) MasterKeyPath() string {
+	if p := strings.TrimSpace(c.MasterKeyFile); p != "" {
+		return p
+	}
+	return filepath.Join(c.DataDir, "master.key")
+}
+
+// MasterKeyInsideDataDir 报告主密钥文件是否落在 DataDir 目录（或其子目录）之内。
+func (c Config) MasterKeyInsideDataDir() bool {
+	if strings.TrimSpace(c.DataDir) == "" {
+		return false
+	}
+	dataDir := filepath.Clean(c.DataDir)
+	keyPath := filepath.Clean(c.MasterKeyPath())
+	if runtime.GOOS == "windows" {
+		dataDir = strings.ToLower(dataDir)
+		keyPath = strings.ToLower(keyPath)
+	}
+	rel, err := filepath.Rel(dataDir, keyPath)
+	if err != nil {
+		return false
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
 
 // legacyPrefix 是最初那版（oci-tools）的环境变量前缀。
 //
@@ -78,9 +124,36 @@ func Load() (Config, error) {
 		Addr:              orDefault(lookupEnv("ADDR"), "127.0.0.1:8080"),
 		DataDir:           orDefault(lookupEnv("DATA_DIR"), "./data"),
 		MasterKeyHex:      lookupEnv("MASTER_KEY"),
+		MasterKeyFile:     lookupEnv("MASTER_KEY_FILE"),
+		SetupToken:        lookupEnv("SETUP_TOKEN"),
 		StaticDir:         lookupEnv("STATIC_DIR"),
 		SessionTTL:        12 * time.Hour,
 		TrustProxyHeaders: parseBool(lookupEnv("TRUST_PROXY")),
+		LogLevel:          "info",
+		LogFormat:         "text",
+	}
+
+	if v := lookupEnv("LOG_LEVEL"); v != "" {
+		lvl, err := parseLogLevel(v)
+		if err != nil {
+			return cfg, fmt.Errorf("config: %sLOG_LEVEL %w", envPrefix, err)
+		}
+		cfg.LogLevel = lvl
+	}
+	if v := lookupEnv("LOG_FORMAT"); v != "" {
+		fmtName, err := parseLogFormat(v)
+		if err != nil {
+			return cfg, fmt.Errorf("config: %sLOG_FORMAT %w", envPrefix, err)
+		}
+		cfg.LogFormat = fmtName
+	}
+	cfg.AllowPrivateProxy = !cfg.ListensPublicly()
+	if v := lookupEnv("ALLOW_PRIVATE_PROXY"); v != "" {
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			return cfg, fmt.Errorf("config: %sALLOW_PRIVATE_PROXY 格式无效 (%q): %w", envPrefix, v, err)
+		}
+		cfg.AllowPrivateProxy = b
 	}
 
 	if v := lookupEnv("SESSION_TTL"); v != "" {
@@ -102,29 +175,52 @@ func Load() (Config, error) {
 		cfg.NotifyAllowedNets = nets
 	}
 
+	if v := lookupEnv("PROXY_ALLOWED_NETS"); v != "" {
+		nets, err := parseAllowedNets(v)
+		if err != nil {
+			return cfg, fmt.Errorf("config: %sPROXY_ALLOWED_NETS 无效: %w", envPrefix, err)
+		}
+		cfg.ProxyAllowedNets = nets
+	}
+
 	abs, err := filepath.Abs(cfg.DataDir)
 	if err != nil {
 		return cfg, fmt.Errorf("config: 解析数据目录失败: %w", err)
 	}
 	cfg.DataDir = abs
 
+	if cfg.MasterKeyFile != "" {
+		keyAbs, err := filepath.Abs(cfg.MasterKeyFile)
+		if err != nil {
+			return cfg, fmt.Errorf("config: 解析主密钥路径失败: %w", err)
+		}
+		cfg.MasterKeyFile = keyAbs
+	}
+
 	return cfg, nil
 }
 
 // ListensPublicly 报告监听地址是否会接受来自外部网络的连接，
-// 用于在启动日志里给出安全提示。
+// 用于在启动日志、首次设置引导令牌及代理默认出网策略里判断暴露面。
+// Addr 留空（例如单元测试直接构造零值 Config{}）时按默认回环处理，
+// 而显式传入 ":8080"、"0.0.0.0:8080"、"[::]:8080" 等通配监听则视为公网可达。
 func (c Config) ListensPublicly() bool {
-	host := c.Addr
+	addr := strings.TrimSpace(c.Addr)
+	if addr == "" {
+		return false
+	}
+	host := addr
 	if idx := strings.LastIndex(host, ":"); idx >= 0 {
 		host = host[:idx]
 	}
 	host = strings.Trim(host, "[]")
-	switch host {
-	case "127.0.0.1", "localhost", "::1":
+	if strings.EqualFold(host, "localhost") {
 		return false
-	default:
-		return true
 	}
+	if ip, err := netip.ParseAddr(host); err == nil && ip.Unmap().IsLoopback() {
+		return false
+	}
+	return true
 }
 
 func parseBool(v string) bool {
@@ -137,6 +233,32 @@ func orDefault(v, fallback string) string {
 		return v
 	}
 	return fallback
+}
+
+func parseLogLevel(v string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "debug":
+		return "debug", nil
+	case "info":
+		return "info", nil
+	case "warn", "warning":
+		return "warn", nil
+	case "error":
+		return "error", nil
+	default:
+		return "", fmt.Errorf("无效 (%q)，仅支持 debug/info/warn/error", v)
+	}
+}
+
+func parseLogFormat(v string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "text":
+		return "text", nil
+	case "json":
+		return "json", nil
+	default:
+		return "", fmt.Errorf("无效 (%q)，仅支持 text/json", v)
+	}
 }
 
 // parseAllowedNets 解析逗号分隔的网段或单个 IP，例如 "10.0.0.0/8,192.168.1.5"。

@@ -74,8 +74,15 @@ func init() {
 		// ociconn / capacitysvc
 		"conn.proxy_invalid":     {"账号 %s 的代理地址无效", "The proxy address of account %s is invalid"},
 		"conn.proxy_unavailable": {"账号 %s 的代理不可用", "The proxy of account %s is unavailable"},
+		"conn.proxy_disabled":    {"账号 %s 绑定的代理已停用", "The proxy bound to account %s is disabled"},
+		"store.proxy_disabled":   {"代理已停用，拒绝建立连接", "The proxy is disabled; connection refused"},
 		"cap.creds_failed":       {"读取账号凭据失败：%s", "Couldn't read account credentials: %s"},
+		// setup / smtp / egress
+		"setup.token_required": {"首次初始化必须提供有效的初始化令牌", "A setup bootstrap token is required to complete initial setup"},
+		"setup.invalid_token":  {"初始化令牌无效", "Invalid setup bootstrap token"},
+		"smtp.invalid_banner":  {"SMTP 握手失败：对端返回的不是有效的 SMTP 响应", "SMTP handshake failed: the remote server did not return a valid SMTP greeting"},
 		// proxypool
+		"proxy.egress_blocked":  {"代理地址属于禁止访问的回环、内网或链路本地网段", "The proxy address belongs to a blocked loopback, private, or link-local network"},
 		"proxy.addr_invalid":    {"代理地址无效: %s", "Invalid proxy address: %s"},
 		"proxy.region_invalid":  {"区域无效: %s", "Invalid region: %s"},
 		"proxy.connect_timeout": {"连接代理超时——代理地址或端口不对，或者代理已经挂了", "Timed out connecting to the proxy — wrong address or port, or the proxy is down"},

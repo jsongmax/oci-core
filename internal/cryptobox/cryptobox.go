@@ -76,7 +76,7 @@ func (b *Box) Open(ciphertext, nonce []byte, aad string) ([]byte, error) {
 // LoadOrCreateMasterKey 从 path 读取主密钥；文件不存在时生成一把新的并写入。
 //
 // 文件内容是 64 个十六进制字符，方便用户备份和通过环境变量迁移。
-// 权限设为 0600——在 Windows 上 ACL 语义不同，但设置它无害且在 Linux 部署时是必需的。
+// 同时在 Unix（0700/0600）与 Windows（受保护的当前用户专属 NTFS DACL）上收紧目录与文件权限。
 func LoadOrCreateMasterKey(path string) ([]byte, error) {
 	data, err := os.ReadFile(path)
 	switch {
@@ -85,6 +85,9 @@ func LoadOrCreateMasterKey(path string) ([]byte, error) {
 		if err != nil {
 			return nil, fmt.Errorf("cryptobox: 主密钥文件 %s 内容无效: %w", path, err)
 		}
+		// 尽力收紧历史遗留文件的权限；只读挂载（如只读 Docker Secret）下忽略权限修改失败。
+		_ = TightenDirPermissions(filepath.Dir(path))
+		_ = TightenFilePermissions(path)
 		return key, nil
 
 	case errors.Is(err, os.ErrNotExist):
@@ -92,17 +95,57 @@ func LoadOrCreateMasterKey(path string) ([]byte, error) {
 		if _, err := io.ReadFull(rand.Reader, key); err != nil {
 			return nil, fmt.Errorf("cryptobox: 生成主密钥失败: %w", err)
 		}
-		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		dir := filepath.Dir(path)
+		if err := os.MkdirAll(dir, 0o700); err != nil {
 			return nil, fmt.Errorf("cryptobox: 创建主密钥目录失败: %w", err)
 		}
+		_ = TightenDirPermissions(dir)
 		if err := os.WriteFile(path, []byte(hex.EncodeToString(key)+"\n"), 0o600); err != nil {
 			return nil, fmt.Errorf("cryptobox: 写入主密钥失败: %w", err)
+		}
+		if err := TightenFilePermissions(path); err != nil {
+			return nil, fmt.Errorf("cryptobox: 收紧主密钥文件权限失败: %w", err)
 		}
 		return key, nil
 
 	default:
 		return nil, fmt.Errorf("cryptobox: 读取主密钥失败: %w", err)
 	}
+}
+
+// TightenDirPermissions 将目录权限收紧为仅属主可访问（Unix 0700；Windows 保护态 NTFS DACL）。
+func TightenDirPermissions(path string) error {
+	if strings.TrimSpace(path) == "" {
+		return nil
+	}
+	return tightenPermissions(path, true)
+}
+
+// TightenFilePermissions 将文件权限收紧为仅属主可读写（Unix 0600；Windows 保护态 NTFS DACL）。
+func TightenFilePermissions(path string) error {
+	if strings.TrimSpace(path) == "" {
+		return nil
+	}
+	return tightenPermissions(path, false)
+}
+
+// TightenSQLitePermissions 收紧 SQLite 主库文件及已存在的 -wal / -shm 附属文件权限。
+func TightenSQLitePermissions(dbPath string) error {
+	if strings.TrimSpace(dbPath) == "" {
+		return nil
+	}
+	for _, p := range []string{dbPath, dbPath + "-wal", dbPath + "-shm"} {
+		if _, err := os.Stat(p); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return err
+		}
+		if err := TightenFilePermissions(p); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // DecodeKey 解析十六进制表示的主密钥，用于从环境变量注入。
