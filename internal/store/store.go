@@ -14,8 +14,10 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -30,10 +32,14 @@ var ErrNotFound = errors.New("store: 记录不存在")
 // ErrConflict 表示违反了唯一约束（重复的用户名、租户或账号代号）。
 var ErrConflict = errors.New("store: 记录已存在")
 
-// Store 持有数据库连接与用于私钥加解密的 Box。
+// Store 持有数据库读写连接池与用于凭据加解密的 Box。
+//
+// SQLite WAL 模式下写天然串行（db 限制为单连接并开启 IMMEDIATE 事务锁），
+// 而纯读请求走独立的只读连接池（readDB），避免慢查询或流式导出阻塞全局写操作与其它读请求。
 type Store struct {
-	db  *sql.DB
-	box *cryptobox.Box
+	db     *sql.DB
+	readDB *sql.DB
+	box    *cryptobox.Box
 }
 
 // Open 打开（必要时创建）数据库并执行建表语句。
@@ -41,22 +47,38 @@ func Open(path string, box *cryptobox.Box) (*Store, error) {
 	if box == nil {
 		return nil, errors.New("store: 缺少 cryptobox，私钥无法加密存储")
 	}
-	if dir := filepath.Dir(path); dir != "" && dir != "." {
-		if err := os.MkdirAll(dir, 0o700); err != nil {
-			return nil, fmt.Errorf("store: 创建数据目录失败: %w", err)
+	mem := isMemorySQLitePath(path)
+	if !mem && !strings.HasPrefix(path, "file:") {
+		if dir := filepath.Dir(path); dir != "" && dir != "." {
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				return nil, fmt.Errorf("store: 创建数据目录失败: %w", err)
+			}
 		}
 	}
 
-	// WAL 提升并发读性能；busy_timeout 避免瞬时锁冲突直接报错；
+	// WAL 提升并发读性能；synchronous(NORMAL) 在 WAL 下兼具持久性与吞吐；
+	// _txlock=immediate 让写事务一开始就拿写锁，避免读锁升级死锁；
+	// busy_timeout 避免瞬时锁冲突直接报错；
 	// foreign_keys 让 ON DELETE CASCADE 真正生效（SQLite 默认是关的）；
 	// secure_delete 让被删除或覆盖的内容在页内清零，凭据迁移成密文后不在空闲页里留下明文。
-	dsn := path + "?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_pragma=secure_delete(1)"
-	db, err := sql.Open("sqlite", dsn)
+	writeParams := url.Values{}
+	writeParams.Set("_txlock", "immediate")
+	writeParams.Add("_pragma", "journal_mode(WAL)")
+	writeParams.Add("_pragma", "synchronous(NORMAL)")
+	writeParams.Add("_pragma", "busy_timeout(5000)")
+	writeParams.Add("_pragma", "foreign_keys(1)")
+	writeParams.Add("_pragma", "secure_delete(1)")
+
+	writeDSN, err := buildSQLiteDSN(path, writeParams)
+	if err != nil {
+		return nil, fmt.Errorf("store: 构造数据库地址失败: %w", err)
+	}
+	db, err := sql.Open("sqlite", writeDSN)
 	if err != nil {
 		return nil, fmt.Errorf("store: 打开数据库失败: %w", err)
 	}
 
-	// SQLite 的写是串行的，放开连接数只会制造锁竞争。
+	// SQLite 的写是串行的，写连接池固定 1 条连接即可彻底消除进程内写锁竞争。
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
 
@@ -73,9 +95,11 @@ func Open(path string, box *cryptobox.Box) (*Store, error) {
 		return nil, err
 	}
 
-	s := &Store{db: db, box: box}
+	// 先在仅打开单写连接的状态下跑完敏感数据迁移与 WAL TRUNCATE checkpoint，
+	// 保证没有任何并发读连接占住旧快照，旧明文页能够立刻合回主库并截断 WAL。
+	s := &Store{db: db, readDB: db, box: box}
 	ctx := context.Background()
-	// 升级前的 TOTP 密钥与渠道凭据是明文，启动时改写成密文。
+	// 升级前的 TOTP 密钥、渠道凭据与守候任务配置是明文，启动时改写成密文并清洗残留 URL。
 	// 失败不阻断启动：未迁移的行仍能按明文读出，下次启动会再试。
 	secrets, err := s.migratePlaintextSecrets(ctx)
 	if err != nil {
@@ -91,7 +115,78 @@ func Open(path string, box *cryptobox.Box) (*Store, error) {
 	if secrets+proxies > 0 {
 		s.checkpointAfterMigration(ctx)
 	}
+
+	if !mem {
+		readParams := url.Values{}
+		readParams.Add("_pragma", "query_only(1)")
+		readParams.Add("_pragma", "busy_timeout(5000)")
+		readParams.Add("_pragma", "synchronous(NORMAL)")
+
+		readDSN, err := buildSQLiteDSN(path, readParams)
+		if err != nil {
+			db.Close()
+			return nil, fmt.Errorf("store: 构造只读数据库地址失败: %w", err)
+		}
+		readDB, err := sql.Open("sqlite", readDSN)
+		if err != nil {
+			db.Close()
+			return nil, fmt.Errorf("store: 打开只读数据库连接池失败: %w", err)
+		}
+		maxReaders := max(4, runtime.NumCPU())
+		readDB.SetMaxOpenConns(maxReaders)
+		readDB.SetMaxIdleConns(maxReaders)
+		if err := readDB.Ping(); err != nil {
+			readDB.Close()
+			db.Close()
+			return nil, fmt.Errorf("store: 连接只读数据库池失败: %w", err)
+		}
+		s.readDB = readDB
+	}
 	return s, nil
+}
+
+func isMemorySQLitePath(path string) bool {
+	trimmed := strings.TrimSpace(path)
+	return trimmed == ":memory:" ||
+		strings.HasPrefix(trimmed, "file::memory:") ||
+		strings.Contains(strings.ToLower(trimmed), "mode=memory")
+}
+
+// buildSQLiteDSN 安全构造 SQLite 连接串，对文件路径中的空格、?、#、% 等特殊字符按 URI 规范编码。
+func buildSQLiteDSN(path string, params url.Values) (string, error) {
+	trimmed := strings.TrimSpace(path)
+	if trimmed == ":memory:" {
+		return ":memory:?" + params.Encode(), nil
+	}
+	if strings.HasPrefix(trimmed, "file:") {
+		u, err := url.Parse(trimmed)
+		if err != nil {
+			return "", err
+		}
+		q := u.Query()
+		for k, vals := range params {
+			for _, v := range vals {
+				q.Add(k, v)
+			}
+		}
+		u.RawQuery = q.Encode()
+		return u.String(), nil
+	}
+	abs, err := filepath.Abs(trimmed)
+	if err != nil {
+		return "", err
+	}
+	slash := filepath.ToSlash(abs)
+	if !strings.HasPrefix(slash, "/") {
+		// Windows 盘符路径（如 C:/...）在 file URI 中需前置 '/' 构成 file:///C:/...
+		slash = "/" + slash
+	}
+	u := url.URL{
+		Scheme:   "file",
+		Path:     slash,
+		RawQuery: params.Encode(),
+	}
+	return u.String(), nil
 }
 
 // migrations 是对已有库的增量变更。
@@ -126,6 +221,38 @@ var migrations = []string{
 	// 权限自检：概要随账号列表返回，完整报告只在打开详情时读取。
 	`ALTER TABLE accounts ADD COLUMN perm_summary TEXT NOT NULL DEFAULT ''`,
 	`ALTER TABLE accounts ADD COLUMN perm_report TEXT NOT NULL DEFAULT ''`,
+	// 单账号最多只允许一个活动守候任务（running/pending）。建部分唯一索引前先将
+	// 旧库中可能存在的同账号多条活动任务降级为 paused，确保升级启动绝不报错。
+	`UPDATE hunt_tasks SET state = 'paused'
+	 WHERE state IN ('running', 'pending')
+	   AND rowid NOT IN (
+	       SELECT MIN(rowid) FROM hunt_tasks
+	       WHERE state IN ('running', 'pending')
+	       GROUP BY account_id
+	   )`,
+	`CREATE UNIQUE INDEX IF NOT EXISTS idx_hunt_active_account
+	 ON hunt_tasks(account_id) WHERE state IN ('running', 'pending')`,
+	// 一条代理最多只能绑给一个账号。建部分唯一索引前清理旧库中的重复绑定，
+	// 并将被解绑的冲突账号置为停用（enabled = 0），防止静默回落本机直连。
+	`UPDATE accounts SET proxy_id = NULL, enabled = 0
+	 WHERE proxy_id IS NOT NULL AND proxy_id != ''
+	   AND rowid NOT IN (
+	       SELECT MIN(rowid) FROM accounts
+	       WHERE proxy_id IS NOT NULL AND proxy_id != ''
+	       GROUP BY proxy_id
+	   )`,
+	`CREATE UNIQUE INDEX IF NOT EXISTS idx_accounts_proxy_unique
+	 ON accounts(proxy_id) WHERE proxy_id IS NOT NULL AND proxy_id != ''`,
+	// 用户备注拆入独立的持久化表 instance_notes，避免同步瞬时故障下 PruneStaleInstances
+	// 删除缓存行时连带抹掉用户手写备注。迁移旧列后将旧列清空，避免删除备注后重启复辟。
+	`INSERT INTO instance_notes (instance_id, note, updated_at)
+	 SELECT id, note, CASE WHEN synced_at > 0 THEN synced_at ELSE strftime('%s', 'now') END
+	 FROM instances WHERE note != ''
+	 ON CONFLICT(instance_id) DO NOTHING`,
+	`UPDATE instances SET note = '' WHERE note != ''`,
+	`CREATE INDEX IF NOT EXISTS idx_audit_action_id ON audit_logs(action, id DESC)`,
+	`CREATE INDEX IF NOT EXISTS idx_accounts_proxy ON accounts(proxy_id)`,
+	`CREATE INDEX IF NOT EXISTS idx_instances_boot_volume ON instances(boot_volume_id)`,
 }
 
 func migrate(db *sql.DB) error {
@@ -140,11 +267,34 @@ func migrate(db *sql.DB) error {
 	return nil
 }
 
-// Close 关闭数据库连接。
-func (s *Store) Close() error { return s.db.Close() }
+// Close 关闭数据库读写连接池。先关只读池再关写连接，确保最后一条连接关闭时干净回收 WAL。
+func (s *Store) Close() error {
+	var errs []error
+	if s.readDB != nil && s.readDB != s.db {
+		if err := s.readDB.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if s.db != nil {
+		if err := s.db.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
 
-// DB 暴露底层连接，仅供测试与迁移工具使用。
+// DB 暴露底层写连接池，仅供测试与迁移工具使用。
 func (s *Store) DB() *sql.DB { return s.db }
+
+// ReadDB 暴露底层只读连接池（内存库下与 DB() 相同），仅供测试诊断使用。
+func (s *Store) ReadDB() *sql.DB { return s.reader() }
+
+func (s *Store) reader() *sql.DB {
+	if s.readDB != nil {
+		return s.readDB
+	}
+	return s.db
+}
 
 // schema 是完整的建表语句，全部 IF NOT EXISTS，可重复执行。
 //
@@ -216,6 +366,7 @@ CREATE TABLE IF NOT EXISTS audit_logs (
 );
 CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_logs(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_audit_account ON audit_logs(account_id);
+CREATE INDEX IF NOT EXISTS idx_audit_action_id ON audit_logs(action, id DESC);
 
 -- 实例缓存。跨账号聚合要对每个（账号 × 区域）发一轮 API 调用，
 -- 没有缓存的话用户每次打开列表都得等上好几秒。
@@ -249,6 +400,15 @@ CREATE TABLE IF NOT EXISTS instances (
 CREATE INDEX IF NOT EXISTS idx_instances_account ON instances(account_id);
 CREATE INDEX IF NOT EXISTS idx_instances_region  ON instances(region);
 CREATE INDEX IF NOT EXISTS idx_instances_state   ON instances(lifecycle_state);
+CREATE INDEX IF NOT EXISTS idx_instances_boot_volume ON instances(boot_volume_id);
+
+-- 实例用户备注。独立于 instances 缓存表持久化（不加级联删除外键）：
+-- 即使某轮同步或清理短暂移除了实例缓存行，用户手写备注也绝不会丢失。
+CREATE TABLE IF NOT EXISTS instance_notes (
+    instance_id TEXT PRIMARY KEY,
+    note        TEXT NOT NULL,
+    updated_at  INTEGER NOT NULL
+);
 
 -- 全局设置。键值对存储，避免每加一个开关就改一次表结构。
 CREATE TABLE IF NOT EXISTS settings (
@@ -396,7 +556,7 @@ CREATE TABLE IF NOT EXISTS proxies (
 );
 `
 
-// newID 生成 16 位十六进制的主键。对本工具的规模而言，128 位熵远超需求。
+// newID 生成 16 位十六进制的主键（8 字节 = 64 位熵）。对本工具的单机规模而言已足够避免碰撞。
 func newID() (string, error) {
 	buf := make([]byte, 8)
 	if _, err := io.ReadFull(rand.Reader, buf); err != nil {

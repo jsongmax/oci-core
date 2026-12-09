@@ -3,9 +3,12 @@ package store
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"errors"
+	"path/filepath"
 	"testing"
 
+	"ocicore/internal/cryptobox"
 	"ocicore/internal/proxypool"
 )
 
@@ -344,5 +347,93 @@ func TestCreateAccountWithProxy(t *testing.T) {
 	in3.ProxyID = "no-such-proxy"
 	if _, err := st.CreateAccount(ctx, in3); !errors.Is(err, ErrNotFound) {
 		t.Errorf("代理不存在时应返回 ErrNotFound，实际 %v", err)
+	}
+}
+
+func TestProxyURLFailsClosedWhenDisabled(t *testing.T) {
+	st := newTestStore(t)
+	ctx := context.Background()
+
+	p, err := st.CreateProxy(ctx, testProxy("1.2.3.4"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	off := false
+	if _, err := st.UpdateProxy(ctx, p.ID, ProxyUpdate{Enabled: &off}); err != nil {
+		t.Fatalf("停用代理失败: %v", err)
+	}
+	if u, err := st.ProxyURL(ctx, p.ID); !errors.Is(err, ErrProxyDisabled) || u != "" {
+		t.Fatalf("代理停用时 ProxyURL 必须失败关闭返回 ErrProxyDisabled，实际 url=%q err=%v", u, err)
+	}
+	on := true
+	if _, err := st.UpdateProxy(ctx, p.ID, ProxyUpdate{Enabled: &on}); err != nil {
+		t.Fatalf("重新启用代理失败: %v", err)
+	}
+	if u, err := st.ProxyURL(ctx, p.ID); err != nil || u == "" {
+		t.Fatalf("代理重新启用后应能取出地址，实际 url=%q err=%v", u, err)
+	}
+}
+
+func TestMigrateDeduplicatesSharedProxiesAndEnforcesUniqueIndex(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "legacy-proxy.db")
+	box, err := cryptobox.New(make([]byte, cryptobox.KeySize))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 先模拟一份尚无部分唯一索引但存在两条账号共用同一 proxy_id 的旧库。
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rawDB.Exec(schema); err != nil {
+		rawDB.Close()
+		t.Fatal(err)
+	}
+	if _, err := rawDB.Exec(`ALTER TABLE accounts ADD COLUMN proxy_id TEXT`); err != nil {
+		rawDB.Close()
+		t.Fatal(err)
+	}
+	if _, err := rawDB.Exec(`
+		INSERT INTO proxies (id, label, scheme, host, port, username, enabled, last_status, created_at, updated_at)
+		VALUES ('p1', 'shared', 'http', '1.2.3.4', 8080, '', 1, 'unknown', 1, 1);
+		INSERT INTO accounts (id, alias, code, color_index, tenancy_ocid, user_ocid, fingerprint,
+			key_ciphertext, key_nonce, default_region, proxy_id, enabled, status, created_at, updated_at)
+		VALUES
+			('a1', '一号', 'ONE', 1, 'ocid1.tenancy.oc1..one', 'u1', 'fp1', X'00', X'00', 'ap-tokyo-1', 'p1', 1, 'ok', 1, 1),
+			('a2', '二号', 'TWO', 2, 'ocid1.tenancy.oc1..two', 'u2', 'fp2', X'00', X'00', 'ap-tokyo-1', 'p1', 1, 'ok', 2, 2);
+	`); err != nil {
+		rawDB.Close()
+		t.Fatal(err)
+	}
+	rawDB.Close()
+
+	st, err := Open(dbPath, box)
+	if err != nil {
+		t.Fatalf("存在历史重复代理绑定时 Open 应自动去重并成功启动，实际失败: %v", err)
+	}
+	defer st.Close()
+
+	ctx := context.Background()
+	a1, err := st.GetAccount(ctx, "a1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	a2, err := st.GetAccount(ctx, "a2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p1, _ := st.AccountProxyID(ctx, "a1")
+	p2, _ := st.AccountProxyID(ctx, "a2")
+	if p1 != "p1" || !a1.Enabled {
+		t.Errorf("首条账号应保留代理绑定且保持启用，实际 proxy=%q enabled=%v", p1, a1.Enabled)
+	}
+	if p2 != "" || a2.Enabled {
+		t.Errorf("冲突账号应解绑并置为停用防止直连泄露，实际 proxy=%q enabled=%v", p2, a2.Enabled)
+	}
+
+	// 数据库层部分唯一索引必须直接拒绝二次绑定。
+	if _, err := st.DB().Exec(`UPDATE accounts SET proxy_id = 'p1' WHERE id = 'a2'`); !isUniqueViolation(err) {
+		t.Errorf("idx_accounts_proxy_unique 应在数据库层阻止共用代理，实际 err=%v", err)
 	}
 }

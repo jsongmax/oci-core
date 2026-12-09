@@ -3,10 +3,13 @@ package store
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"regexp"
 	"strings"
+	"unicode/utf8"
 )
 
 // sealedPrefix 标记一个 TEXT 列里存的是密文而不是旧版明文。
@@ -22,6 +25,7 @@ const (
 	aadTOTPSecret     = "users.totp_secret:"
 	aadChannelConfig  = "notification_channels.config:"
 	aadLegacyProxyURL = "accounts.proxy_url:"
+	aadHuntSpec       = "hunt_tasks.spec:"
 )
 
 // sealText 把 plain 加密成可存入 TEXT 列的形式：前缀 + base64(nonce ‖ 密文)。
@@ -71,14 +75,15 @@ func (s *Store) sealTOTPSecret(userID, secret string) (string, error) {
 	return sealed, nil
 }
 
-// migratePlaintextSecrets 把升级前以明文落库的 TOTP 密钥与通知渠道配置改写成密文。
+// migratePlaintextSecrets 把升级前以明文落库的 TOTP 密钥、通知渠道配置与守候任务配置改写成密文，
+// 并清洗通知渠道历史错误字段里残留的 http(s):// URL（可能含 Bot Token 或 Webhook 密钥）。
 //
 // 幂等：已带前缀的行不会被选中。逐行更新，任何一行失败都不影响其余行，
 // 未迁移的行仍能按明文读出。changed 是实际改写的行数。
 func (s *Store) migratePlaintextSecrets(ctx context.Context) (changed int, err error) {
 	type row struct{ id, value string }
-	collect := func(query string) ([]row, error) {
-		rows, err := s.db.QueryContext(ctx, query, sealedPrefix+"%")
+	collect := func(query string, args ...any) ([]row, error) {
+		rows, err := s.db.QueryContext(ctx, query, args...)
 		if err != nil {
 			return nil, err
 		}
@@ -94,13 +99,21 @@ func (s *Store) migratePlaintextSecrets(ctx context.Context) (changed int, err e
 		return out, rows.Err()
 	}
 
-	users, err := collect(`SELECT id, totp_secret FROM users WHERE totp_secret != '' AND totp_secret NOT LIKE ?`)
+	users, err := collect(`SELECT id, totp_secret FROM users WHERE totp_secret != '' AND totp_secret NOT LIKE ?`, sealedPrefix+"%")
 	if err != nil {
 		return 0, fmt.Errorf("store: 查询待加密的 TOTP 密钥失败: %w", err)
 	}
-	channels, err := collect(`SELECT id, config FROM notification_channels WHERE config NOT LIKE ?`)
+	channels, err := collect(`SELECT id, config FROM notification_channels WHERE config NOT LIKE ?`, sealedPrefix+"%")
 	if err != nil {
 		return 0, fmt.Errorf("store: 查询待加密的渠道配置失败: %w", err)
+	}
+	hunts, err := collect(`SELECT id, spec FROM hunt_tasks WHERE spec != '' AND spec NOT LIKE ?`, sealedPrefix+"%")
+	if err != nil {
+		return 0, fmt.Errorf("store: 查询待加密的守候任务配置失败: %w", err)
+	}
+	chanErrors, err := collect(`SELECT id, last_error FROM notification_channels WHERE last_error != ''`)
+	if err != nil {
+		return 0, fmt.Errorf("store: 查询待清洗的渠道错误记录失败: %w", err)
 	}
 
 	var errs []error
@@ -125,7 +138,113 @@ func (s *Store) migratePlaintextSecrets(ctx context.Context) (changed int, err e
 			errs = append(errs, fmt.Errorf("渠道 %s: %w", c.id, err))
 		}
 	}
+	for _, h := range hunts {
+		sealed, err := s.sealText(h.value, aadHuntSpec+h.id)
+		if err == nil {
+			err = s.execCounting(ctx, &changed,
+				`UPDATE hunt_tasks SET spec = ? WHERE id = ? AND spec = ?`, sealed, h.id, h.value)
+		}
+		if err != nil {
+			errs = append(errs, fmt.Errorf("守候任务 %s: %w", h.id, err))
+		}
+	}
+	for _, ce := range chanErrors {
+		clean := scrubLegacyErrorURLs(ce.value)
+		if clean == ce.value {
+			continue
+		}
+		if err := s.execCounting(ctx, &changed,
+			`UPDATE notification_channels SET last_error = ? WHERE id = ? AND last_error = ?`,
+			clean, ce.id, ce.value); err != nil {
+			errs = append(errs, fmt.Errorf("渠道错误记录 %s: %w", ce.id, err))
+		}
+	}
 	return changed, errors.Join(errs...)
+}
+
+var legacyURLRe = regexp.MustCompile(`(?i)https?://[^\s"'<>]+`)
+
+// scrubLegacyErrorURLs 脱敏历史 last_error 文本（包括嵌在 \x1e...\x1f i18n 信封参数中的 URL）。
+func scrubLegacyErrorURLs(s string) string {
+	if s == "" {
+		return ""
+	}
+	if !strings.ContainsRune(s, '\x1e') {
+		return scrubPlainURLs(s)
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	rest := s
+	for {
+		start := strings.IndexByte(rest, '\x1e')
+		if start < 0 {
+			b.WriteString(scrubPlainURLs(rest))
+			break
+		}
+		b.WriteString(scrubPlainURLs(rest[:start]))
+		afterOpen := rest[start+1:]
+		end := strings.IndexByte(afterOpen, '\x1f')
+		if end < 0 {
+			b.WriteString(scrubPlainURLs(rest[start:]))
+			break
+		}
+		b.WriteString(scrubEnvelopeURLs(afterOpen[:end]))
+		rest = afterOpen[end+1:]
+	}
+	return b.String()
+}
+
+func scrubEnvelopeURLs(encoded string) string {
+	raw, err := base64.RawURLEncoding.DecodeString(encoded)
+	if err != nil {
+		return "\x1e" + encoded + "\x1f"
+	}
+	var p struct {
+		K string `json:"k"`
+		A []any  `json:"a,omitempty"`
+	}
+	if err := json.Unmarshal(raw, &p); err != nil || p.K == "" {
+		return "\x1e" + encoded + "\x1f"
+	}
+	changed := false
+	for i, arg := range p.A {
+		if str, ok := arg.(string); ok {
+			clean := scrubLegacyErrorURLs(str)
+			if clean != str {
+				p.A[i] = clean
+				changed = true
+			}
+		}
+	}
+	if !changed {
+		return "\x1e" + encoded + "\x1f"
+	}
+	reencoded, err := json.Marshal(p)
+	if err != nil {
+		return "\x1e" + encoded + "\x1f"
+	}
+	return "\x1e" + base64.RawURLEncoding.EncodeToString(reencoded) + "\x1f"
+}
+
+func scrubPlainURLs(seg string) string {
+	if seg == "" {
+		return ""
+	}
+	return legacyURLRe.ReplaceAllStringFunc(seg, func(m string) string {
+		suffix := ""
+		for len(m) > 0 {
+			r, size := utf8.DecodeLastRuneInString(m)
+			if r == '）' || r == '，' || r == '。' || r == '；' || r == '】' ||
+				(r == ')' && !strings.ContainsRune(m[:len(m)-size], '(')) ||
+				(r == ']' && !strings.ContainsRune(m[:len(m)-size], '[')) {
+				suffix = string(r) + suffix
+				m = m[:len(m)-size]
+				continue
+			}
+			break
+		}
+		return "[REDACTED]" + suffix
+	})
 }
 
 // execCounting 执行一条写语句，把影响行数累加到 changed。

@@ -73,7 +73,7 @@ const instanceColumns = `i.id, i.account_id, i.region, i.compartment_id, i.displ
 	i.availability_domain, i.fault_domain, i.shape, i.ocpus, i.memory_gb, i.baseline_ocpu, i.lifecycle_state,
 	i.image_id, i.image_os, i.public_ip, i.private_ip, i.ipv6, i.secondary_ipv4, i.secondary_ipv6, i.vnic_id, i.subnet_id,
 	i.boot_volume_id, i.boot_volume_gb, i.boot_volume_vpus,
-	i.time_created, i.running_since, i.synced_at, i.last_error, i.note,
+	i.time_created, i.running_since, i.synced_at, i.last_error, COALESCE(n.note, ''),
 	a.alias, a.code, a.color_index`
 
 // UpsertInstance 写入或更新一条实例缓存。
@@ -124,6 +124,16 @@ func (s *Store) UpsertInstance(ctx context.Context, in Instance) error {
 	if err != nil {
 		return fmt.Errorf("store: 写入实例缓存失败: %w", err)
 	}
+	// 用户备注存放在独立的 instance_notes 表中，不随 instances 缓存清理丢失。
+	// 若调用方显式传入了非空备注且尚无记录，顺手补种一份；已有记录则以 SetInstanceNote 为准。
+	if in.Note != "" {
+		if _, err := s.db.ExecContext(ctx, `
+			INSERT INTO instance_notes (instance_id, note, updated_at)
+			VALUES (?, ?, ?)
+			ON CONFLICT(instance_id) DO NOTHING`, in.ID, in.Note, nowUnix()); err != nil {
+			return fmt.Errorf("store: 补写实例备注失败: %w", err)
+		}
+	}
 	return nil
 }
 
@@ -149,20 +159,39 @@ func (s *Store) SetInstanceState(ctx context.Context, instanceID, state string) 
 
 // SetInstanceNote 写入用户备注。空串表示清除。
 //
-// 单独一个方法而不是并进 UpsertInstance：后者是同步流程用的，
-// 会用 Oracle 返回的数据覆盖整行；备注不来自 Oracle，必须只由这里改。
+// 备注持久化在独立的 instance_notes 表中，与 instances 缓存行解耦：
+// 即使后台同步因瞬时故障触发 PruneStaleInstances 删掉缓存行，用户备注也不会丢失。
+// 同时完全不动 instances.synced_at，不影响陈旧缓存清理判定。
 func (s *Store) SetInstanceNote(ctx context.Context, instanceID, note string) error {
-	// 只动 note 一列。synced_at 是 PruneStaleInstances 判断「本轮没被刷新到」
-	// 的依据，顺手更新它会让一台已从 Oracle 消失的实例躲过清理。
-	res, err := s.db.ExecContext(ctx,
-		`UPDATE instances SET note = ? WHERE id = ?`, note, instanceID)
-	if err != nil {
-		return fmt.Errorf("store: 写入实例备注失败: %w", err)
-	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return ErrNotFound
-	}
-	return nil
+	return s.inTx(ctx, func(tx *sql.Tx) error {
+		var exists int
+		err := tx.QueryRowContext(ctx, `SELECT 1 FROM instances WHERE id = ?`, instanceID).Scan(&exists)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return fmt.Errorf("store: 查询实例失败: %w", err)
+		}
+
+		if note == "" {
+			if _, err := tx.ExecContext(ctx,
+				`DELETE FROM instance_notes WHERE instance_id = ?`, instanceID); err != nil {
+				return fmt.Errorf("store: 清除实例备注失败: %w", err)
+			}
+			return nil
+		}
+
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO instance_notes (instance_id, note, updated_at)
+			VALUES (?, ?, ?)
+			ON CONFLICT(instance_id) DO UPDATE SET
+				note = excluded.note,
+				updated_at = excluded.updated_at`,
+			instanceID, note, nowUnix()); err != nil {
+			return fmt.Errorf("store: 写入实例备注失败: %w", err)
+		}
+		return nil
+	})
 }
 
 // SetInstanceError 记录一次操作失败，供前端在该行浮出错误条。
@@ -178,6 +207,46 @@ func (s *Store) SetInstanceError(ctx context.Context, instanceID, message string
 // ClearInstanceError 清除错误标记。用户确认过错误提示后调用。
 func (s *Store) ClearInstanceError(ctx context.Context, instanceID string) error {
 	return s.SetInstanceError(ctx, instanceID, "")
+}
+
+// UpdateInstanceBootVolume 按引导卷 OCID 定向更新缓存实例的引导卷容量与 VPU，
+// 避免全表扫描与整行 UpsertInstance 冲刷 synced_at，并返回所有受影响的实例缓存行。
+func (s *Store) UpdateInstanceBootVolume(ctx context.Context, bootVolumeID string, sizeGB, vpus int64) ([]Instance, error) {
+	bootVolumeID = strings.TrimSpace(bootVolumeID)
+	if bootVolumeID == "" {
+		return nil, nil
+	}
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE instances SET boot_volume_gb = ?, boot_volume_vpus = ? WHERE boot_volume_id = ?`,
+		sizeGB, vpus, bootVolumeID)
+	if err != nil {
+		return nil, fmt.Errorf("store: 更新实例引导卷缓存失败: %w", err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return nil, nil
+	}
+
+	rows, err := s.reader().QueryContext(ctx, `
+		SELECT `+instanceColumns+`
+		FROM instances i
+		JOIN accounts a ON a.id = i.account_id
+		LEFT JOIN instance_notes n ON n.instance_id = i.id
+		WHERE i.boot_volume_id = ?
+		ORDER BY a.created_at ASC, i.display_name ASC`, bootVolumeID)
+	if err != nil {
+		return nil, fmt.Errorf("store: 读取已更新引导卷的实例失败: %w", err)
+	}
+	defer rows.Close()
+
+	out := make([]Instance, 0, 1)
+	for rows.Next() {
+		inst, err := scanInstance(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *inst)
+	}
+	return out, rows.Err()
 }
 
 // InstanceFilter 是实例列表的过滤条件。
@@ -223,9 +292,11 @@ func (s *Store) ListInstances(ctx context.Context, f InstanceFilter) ([]Instance
 		args = append(args, like, like, like)
 	}
 
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.reader().QueryContext(ctx, `
 		SELECT `+instanceColumns+`
-		FROM instances i JOIN accounts a ON a.id = i.account_id
+		FROM instances i
+		JOIN accounts a ON a.id = i.account_id
+		LEFT JOIN instance_notes n ON n.instance_id = i.id
 		WHERE `+strings.Join(where, " AND ")+`
 		ORDER BY a.created_at ASC, i.display_name ASC`, args...)
 	if err != nil {
@@ -246,9 +317,11 @@ func (s *Store) ListInstances(ctx context.Context, f InstanceFilter) ([]Instance
 
 // GetInstance 按 OCID 读取单条实例缓存。
 func (s *Store) GetInstance(ctx context.Context, instanceID string) (*Instance, error) {
-	row := s.db.QueryRowContext(ctx, `
+	row := s.reader().QueryRowContext(ctx, `
 		SELECT `+instanceColumns+`
-		FROM instances i JOIN accounts a ON a.id = i.account_id
+		FROM instances i
+		JOIN accounts a ON a.id = i.account_id
+		LEFT JOIN instance_notes n ON n.instance_id = i.id
 		WHERE i.id = ?`, instanceID)
 	inst, err := scanInstance(row)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -283,7 +356,7 @@ func (s *Store) PruneStaleInstances(ctx context.Context, accountID, region strin
 
 // CountInstancesByState 统计各状态的实例数，用于总览页 KPI。
 func (s *Store) CountInstancesByState(ctx context.Context) (map[string]int, error) {
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := s.reader().QueryContext(ctx,
 		`SELECT lifecycle_state, COUNT(*) FROM instances
 		 WHERE lifecycle_state != 'TERMINATED' GROUP BY lifecycle_state`)
 	if err != nil {
@@ -312,7 +385,7 @@ type AccountRegionCount struct {
 
 // InstanceDistribution 返回账号 × 区域的实例分布，用于总览页的分布矩阵。
 func (s *Store) InstanceDistribution(ctx context.Context) ([]AccountRegionCount, error) {
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := s.reader().QueryContext(ctx,
 		`SELECT account_id, region, COUNT(*) FROM instances
 		 WHERE lifecycle_state != 'TERMINATED'
 		 GROUP BY account_id, region ORDER BY account_id, region`)

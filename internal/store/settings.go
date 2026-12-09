@@ -2,7 +2,9 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strconv"
 
@@ -14,6 +16,7 @@ const (
 	SettingAllowTerminate       = "policy.allow_terminate"
 	SettingAllowBulkActions     = "policy.allow_bulk_actions"
 	SettingRequireTOTPForDanger = "policy.require_totp_for_danger"
+	SettingConfirmForceRestart  = "policy.confirm_force_restart"
 	SettingSyncIntervalMinutes  = "sync.interval_minutes"
 	SettingCheckIntervalHours   = "check.interval_hours"
 	SettingAuditRetentionDays   = "audit.retention_days"
@@ -30,6 +33,7 @@ type Settings struct {
 	AllowTerminate       bool `json:"allowTerminate"`
 	AllowBulkActions     bool `json:"allowBulkActions"`
 	RequireTOTPForDanger bool `json:"requireTotpForDanger"`
+	ConfirmForceRestart  bool `json:"confirmForceRestart"`
 	SyncIntervalMinutes  int  `json:"syncIntervalMinutes"`
 	// CheckIntervalHours 是自动重跑凭据校验的间隔，0 表示关闭。
 	//
@@ -56,6 +60,7 @@ func DefaultSettings() Settings {
 		AllowTerminate:       true,
 		AllowBulkActions:     true,
 		RequireTOTPForDanger: false,
+		ConfirmForceRestart:  true,
 		SyncIntervalMinutes:  5,
 		// 6 小时：凭据失效是低频事件，每天四次足够及时。
 		// 每次只发两个只读请求，对 API 配额和风控都无关痛痒。
@@ -70,7 +75,7 @@ func DefaultSettings() Settings {
 func (s *Store) Settings(ctx context.Context) (Settings, error) {
 	out := DefaultSettings()
 
-	rows, err := s.db.QueryContext(ctx, `SELECT key, value FROM settings`)
+	rows, err := s.reader().QueryContext(ctx, `SELECT key, value FROM settings`)
 	if err != nil {
 		return out, fmt.Errorf("store: 读取设置失败: %w", err)
 	}
@@ -88,6 +93,8 @@ func (s *Store) Settings(ctx context.Context) (Settings, error) {
 			out.AllowBulkActions = value == "true"
 		case SettingRequireTOTPForDanger:
 			out.RequireTOTPForDanger = value == "true"
+		case SettingConfirmForceRestart:
+			out.ConfirmForceRestart = value == "true"
 		case SettingSyncIntervalMinutes:
 			if n, err := strconv.Atoi(value); err == nil && n > 0 {
 				out.SyncIntervalMinutes = n
@@ -115,6 +122,7 @@ type SettingsUpdate struct {
 	AllowTerminate       *bool
 	AllowBulkActions     *bool
 	RequireTOTPForDanger *bool
+	ConfirmForceRestart  *bool
 	SyncIntervalMinutes  *int
 	CheckIntervalHours   *int
 	AuditRetentionDays   *int
@@ -149,6 +157,11 @@ func (s *Store) UpdateSettings(ctx context.Context, up SettingsUpdate) (Settings
 	}
 	if up.RequireTOTPForDanger != nil {
 		if err := put(SettingRequireTOTPForDanger, strconv.FormatBool(*up.RequireTOTPForDanger)); err != nil {
+			return Settings{}, fmt.Errorf("store: 写入设置失败: %w", err)
+		}
+	}
+	if up.ConfirmForceRestart != nil {
+		if err := put(SettingConfirmForceRestart, strconv.FormatBool(*up.ConfirmForceRestart)); err != nil {
 			return Settings{}, fmt.Errorf("store: 写入设置失败: %w", err)
 		}
 	}
@@ -208,9 +221,15 @@ func (s *Store) UpdateSettings(ctx context.Context, up SettingsUpdate) (Settings
 // GetSettingJSON 读取一个任意结构的 JSON 设置项。
 func (s *Store) GetSettingJSON(ctx context.Context, key string, dst any) (bool, error) {
 	var value string
-	err := s.db.QueryRowContext(ctx, `SELECT value FROM settings WHERE key = ?`, key).Scan(&value)
-	if err != nil {
+	err := s.reader().QueryRowContext(ctx, `SELECT value FROM settings WHERE key = ?`, key).Scan(&value)
+	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("store: 读取设置 %s 失败: %w", key, err)
+	}
+	if sp, ok := dst.(*Settings); ok && *sp == (Settings{}) {
+		*sp = DefaultSettings()
 	}
 	if err := json.Unmarshal([]byte(value), dst); err != nil {
 		return false, fmt.Errorf("store: 解析设置 %s 失败: %w", key, err)

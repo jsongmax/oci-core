@@ -86,6 +86,12 @@ func (t *HuntTask) ADList() []string {
 // ErrHuntNotFound 表示任务不存在。
 var ErrHuntNotFound = i18n.Err("store.task_missing")
 
+// ErrHuntAlreadyRunning 表示同一账号下已有运行中或待运行的守候任务。
+var ErrHuntAlreadyRunning = fmt.Errorf("%w: hunt already running for account", ErrConflict)
+
+// ErrHuntInvalidState 表示任务当前状态不允许执行请求的状态转换。
+var ErrHuntInvalidState = fmt.Errorf("%w: invalid hunt state transition", ErrConflict)
+
 // CreateHuntTask 写入一个新任务。
 func (s *Store) CreateHuntTask(ctx context.Context, t HuntTask) (*HuntTask, error) {
 	if t.ID == "" {
@@ -105,18 +111,26 @@ func (s *Store) CreateHuntTask(ctx context.Context, t HuntTask) (*HuntTask, erro
 		precheck = 1
 	}
 
-	_, err := s.db.ExecContext(ctx, `
+	sealedSpec, err := s.sealText(t.Spec, aadHuntSpec+t.ID)
+	if err != nil {
+		return nil, fmt.Errorf("store: 加密守候任务配置失败: %w", err)
+	}
+
+	_, err = s.db.ExecContext(ctx, `
 		INSERT INTO hunt_tasks
 			(id, account_id, region, name, spec, ads, state, attempts, interval_seconds,
 			 precheck_capacity, last_class, last_error, last_ad, last_try_at, next_at,
 			 instance_id, max_attempts, expires_at, created_at, updated_at)
 		VALUES (?,?,?,?,?,?,?,0,?,?,'','','',0,?,'',?,?,?,?)`,
-		t.ID, t.AccountID, t.Region, t.Name, t.Spec, t.ADs, t.State, t.IntervalSeconds,
+		t.ID, t.AccountID, t.Region, t.Name, sealedSpec, t.ADs, t.State, t.IntervalSeconds,
 		precheck,
 		// next_at 设成"现在"：新建的任务应当立刻试一次，让用户马上看到反馈，
 		// 而不是先等一个间隔——那会让人以为没跑起来。
 		now, t.MaxAttempts, timeToUnix(t.ExpiresAt), now, now)
 	if err != nil {
+		if isUniqueViolation(err) {
+			return nil, ErrHuntAlreadyRunning
+		}
 		return nil, fmt.Errorf("store: 创建守候任务失败: %w", err)
 	}
 	return s.GetHuntTask(ctx, t.ID)
@@ -126,23 +140,34 @@ const huntColumns = `id, account_id, region, name, spec, ads, state, attempts,
 	interval_seconds, precheck_capacity, last_class, last_error, last_ad, last_try_at,
 	next_at, instance_id, max_attempts, expires_at, created_at, updated_at`
 
-func scanHunt(row interface{ Scan(...any) error }) (*HuntTask, error) {
+func (s *Store) scanHunt(row interface{ Scan(...any) error }) (*HuntTask, error) {
 	var (
 		t                                        HuntTask
+		rawSpec                                  string
 		precheck                                 int
 		lastTry, next, expires, created, updated int64
 	)
-	err := row.Scan(&t.ID, &t.AccountID, &t.Region, &t.Name, &t.Spec, &t.ADs,
+	err := row.Scan(&t.ID, &t.AccountID, &t.Region, &t.Name, &rawSpec, &t.ADs,
 		&t.State, &t.Attempts, &t.IntervalSeconds, &precheck, &t.LastClass, &t.LastError,
 		&t.LastAD, &lastTry, &next, &t.InstanceID, &t.MaxAttempts, &expires,
 		&created, &updated)
 	if err != nil {
 		return nil, err
 	}
+	t.Spec, err = s.openText(rawSpec, aadHuntSpec+t.ID)
+	if err != nil {
+		return nil, fmt.Errorf("store: 解密守候任务配置失败（主密钥是否换过？）: %w", err)
+	}
 	t.PrecheckCapacity = precheck != 0
-	t.LastTryAt = unixToTime(lastTry)
-	t.NextAt = unixToTime(next)
-	t.ExpiresAt = unixToTime(expires)
+	if lastTry > 0 {
+		t.LastTryAt = unixToTime(lastTry)
+	}
+	if next > 0 {
+		t.NextAt = unixToTime(next)
+	}
+	if expires > 0 {
+		t.ExpiresAt = unixToTime(expires)
+	}
 	t.CreatedAt = unixToTime(created)
 	t.UpdatedAt = unixToTime(updated)
 	return &t, nil
@@ -150,9 +175,9 @@ func scanHunt(row interface{ Scan(...any) error }) (*HuntTask, error) {
 
 // GetHuntTask 按 ID 读取。
 func (s *Store) GetHuntTask(ctx context.Context, id string) (*HuntTask, error) {
-	row := s.db.QueryRowContext(ctx,
+	row := s.reader().QueryRowContext(ctx,
 		`SELECT `+huntColumns+` FROM hunt_tasks WHERE id = ?`, id)
-	t, err := scanHunt(row)
+	t, err := s.scanHunt(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrHuntNotFound
 	}
@@ -164,7 +189,7 @@ func (s *Store) GetHuntTask(ctx context.Context, id string) (*HuntTask, error) {
 
 // ListHuntTasks 返回全部任务，最新创建的在前。
 func (s *Store) ListHuntTasks(ctx context.Context) ([]HuntTask, error) {
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := s.reader().QueryContext(ctx,
 		`SELECT `+huntColumns+` FROM hunt_tasks ORDER BY created_at DESC`)
 	if err != nil {
 		return nil, fmt.Errorf("store: 查询守候任务失败: %w", err)
@@ -174,7 +199,7 @@ func (s *Store) ListHuntTasks(ctx context.Context) ([]HuntTask, error) {
 	// 空切片而不是 nil：nil 会序列化成 JSON null，前端 .forEach 直接抛异常。
 	out := make([]HuntTask, 0)
 	for rows.Next() {
-		t, err := scanHunt(rows)
+		t, err := s.scanHunt(rows)
 		if err != nil {
 			return nil, err
 		}
@@ -188,14 +213,23 @@ func (s *Store) ListHuntTasks(ctx context.Context) ([]HuntTask, error) {
 // 调度器只认这一个查询：所有"该不该动手"的判断都落在 next_at 上，
 // 而 next_at 是持久化的——进程重启后退避进度原样恢复。
 // 只存内存的话，重启一次就把退避清零，等于变相提高了请求频率。
-func (s *Store) DueHuntTasks(ctx context.Context, now time.Time, limit int) ([]HuntTask, error) {
+func (s *Store) DueHuntTasks(ctx context.Context, now time.Time, limit int, excludeIDs ...string) ([]HuntTask, error) {
 	if limit <= 0 {
 		limit = 4
 	}
-	rows, err := s.db.QueryContext(ctx, `
-		SELECT `+huntColumns+` FROM hunt_tasks
-		WHERE state = ? AND next_at <= ?
-		ORDER BY next_at ASC LIMIT ?`, HuntRunning, now.Unix(), limit)
+	query := `SELECT ` + huntColumns + ` FROM hunt_tasks WHERE state = ? AND next_at <= ?`
+	args := []any{HuntRunning, now.Unix()}
+	if len(excludeIDs) > 0 {
+		placeholders := strings.TrimRight(strings.Repeat("?,", len(excludeIDs)), ",")
+		query += ` AND id NOT IN (` + placeholders + `)`
+		for _, id := range excludeIDs {
+			args = append(args, id)
+		}
+	}
+	query += ` ORDER BY next_at ASC LIMIT ?`
+	args = append(args, limit)
+
+	rows, err := s.reader().QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("store: 查询到期任务失败: %w", err)
 	}
@@ -203,7 +237,7 @@ func (s *Store) DueHuntTasks(ctx context.Context, now time.Time, limit int) ([]H
 
 	out := make([]HuntTask, 0, limit)
 	for rows.Next() {
-		t, err := scanHunt(rows)
+		t, err := s.scanHunt(rows)
 		if err != nil {
 			return nil, err
 		}
@@ -243,13 +277,34 @@ func (s *Store) RecordHuntAttempt(ctx context.Context, id string, a HuntAttempt)
 	}
 	args = append(args, id)
 
+	where := " WHERE id = ?"
+	switch a.State {
+	case "":
+		where += " AND state = ?"
+		args = append(args, HuntRunning)
+	case HuntFailed:
+		where += " AND state IN (?, ?)"
+		args = append(args, HuntRunning, HuntPending)
+	case HuntSucceeded:
+		where += " AND state IN (?, ?, ?)"
+		args = append(args, HuntRunning, HuntPending, HuntPaused)
+	default:
+		where += " AND state = ?"
+		args = append(args, HuntRunning)
+	}
+
 	res, err := s.db.ExecContext(ctx,
-		`UPDATE hunt_tasks SET `+strings.Join(sets, ", ")+` WHERE id = ?`, args...)
+		`UPDATE hunt_tasks SET `+strings.Join(sets, ", ")+where, args...)
 	if err != nil {
 		return fmt.Errorf("store: 记录尝试结果失败: %w", err)
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
-		return ErrHuntNotFound
+		var exists int
+		if err := s.reader().QueryRowContext(ctx,
+			`SELECT 1 FROM hunt_tasks WHERE id = ?`, id).Scan(&exists); errors.Is(err, sql.ErrNoRows) {
+			return ErrHuntNotFound
+		}
+		return nil
 	}
 	return nil
 }
@@ -259,23 +314,58 @@ func (s *Store) RecordHuntAttempt(ctx context.Context, id string, a HuntAttempt)
 // 恢复时把 next_at 拨到"现在"：用户点恢复就是想立刻看到动静，
 // 让他对着一个几分钟的退避倒计时干等没有意义。
 func (s *Store) SetHuntState(ctx context.Context, id, state string) (*HuntTask, error) {
-	next := "next_at"
-	if state == HuntRunning {
-		next = "?"
+	if state != HuntPaused && state != HuntRunning {
+		return nil, ErrHuntInvalidState
 	}
-	args := []any{state}
-	if state == HuntRunning {
-		args = append(args, nowUnix())
-	}
-	args = append(args, nowUnix(), id)
 
-	res, err := s.db.ExecContext(ctx,
-		`UPDATE hunt_tasks SET state = ?, next_at = `+next+`, updated_at = ? WHERE id = ?`, args...)
+	err := s.inTx(ctx, func(tx *sql.Tx) error {
+		var accountID, curState string
+		err := tx.QueryRowContext(ctx,
+			`SELECT account_id, state FROM hunt_tasks WHERE id = ?`, id).Scan(&accountID, &curState)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrHuntNotFound
+		}
+		if err != nil {
+			return fmt.Errorf("store: 读取守候任务状态失败: %w", err)
+		}
+
+		now := nowUnix()
+		switch state {
+		case HuntPaused:
+			if curState != HuntRunning && curState != HuntPending {
+				return ErrHuntInvalidState
+			}
+			if _, err := tx.ExecContext(ctx,
+				`UPDATE hunt_tasks SET state = ?, updated_at = ? WHERE id = ?`,
+				HuntPaused, now, id); err != nil {
+				return fmt.Errorf("store: 暂停守候任务失败: %w", err)
+			}
+		case HuntRunning:
+			if curState != HuntPaused {
+				return ErrHuntInvalidState
+			}
+			var active int
+			if err := tx.QueryRowContext(ctx,
+				`SELECT COUNT(*) FROM hunt_tasks WHERE account_id = ? AND state IN (?, ?) AND id != ?`,
+				accountID, HuntRunning, HuntPending, id).Scan(&active); err != nil {
+				return fmt.Errorf("store: 检查运行中任务失败: %w", err)
+			}
+			if active > 0 {
+				return ErrHuntAlreadyRunning
+			}
+			if _, err := tx.ExecContext(ctx,
+				`UPDATE hunt_tasks SET state = ?, next_at = ?, updated_at = ? WHERE id = ?`,
+				HuntRunning, now, now, id); err != nil {
+				if isUniqueViolation(err) {
+					return ErrHuntAlreadyRunning
+				}
+				return fmt.Errorf("store: 恢复守候任务失败: %w", err)
+			}
+		}
+		return nil
+	})
 	if err != nil {
-		return nil, fmt.Errorf("store: 更新任务状态失败: %w", err)
-	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return nil, ErrHuntNotFound
+		return nil, err
 	}
 	return s.GetHuntTask(ctx, id)
 }
@@ -313,12 +403,35 @@ func (s *Store) DeleteHuntTask(ctx context.Context, id string) error {
 // 而容量是账号级共享的，跑两个任务并不会更快抢到。
 func (s *Store) CountActiveHuntTasks(ctx context.Context, accountID string) (int, error) {
 	var n int
-	err := s.db.QueryRowContext(ctx,
+	err := s.reader().QueryRowContext(ctx,
 		`SELECT COUNT(*) FROM hunt_tasks WHERE account_id = ? AND state IN (?, ?)`,
 		accountID, HuntRunning, HuntPending).Scan(&n)
 	if err != nil {
 		return 0, fmt.Errorf("store: 统计运行中任务失败: %w", err)
 	}
+	return n, nil
+}
+
+// PruneHuntTasks 仅保留最近 keep 条已结束（succeeded / failed）的守候任务，清理更早的历史记录。
+// 运行中（running / pending）及已暂停（paused）的任务不会被清理。
+func (s *Store) PruneHuntTasks(ctx context.Context, keep int) (int64, error) {
+	if keep < 0 {
+		keep = 0
+	}
+	res, err := s.db.ExecContext(ctx, `
+		DELETE FROM hunt_tasks
+		WHERE state IN (?, ?)
+		  AND id NOT IN (
+			SELECT id FROM hunt_tasks
+			WHERE state IN (?, ?)
+			ORDER BY updated_at DESC, created_at DESC, rowid DESC
+			LIMIT ?
+		  )`,
+		HuntSucceeded, HuntFailed, HuntSucceeded, HuntFailed, keep)
+	if err != nil {
+		return 0, fmt.Errorf("store: 清理历史守候任务失败: %w", err)
+	}
+	n, _ := res.RowsAffected()
 	return n, nil
 }
 

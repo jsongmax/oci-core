@@ -137,7 +137,7 @@ func scanJob(row interface{ Scan(...any) error }) (*Job, error) {
 
 // GetJob 按 ID 读取。
 func (s *Store) GetJob(ctx context.Context, id string) (*Job, error) {
-	row := s.db.QueryRowContext(ctx, `SELECT `+jobColumns+` FROM jobs WHERE id = ?`, id)
+	row := s.reader().QueryRowContext(ctx, `SELECT `+jobColumns+` FROM jobs WHERE id = ?`, id)
 	j, err := scanJob(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrJobNotFound
@@ -162,7 +162,7 @@ func (s *Store) ListJobs(ctx context.Context, activeOnly bool, limit int) ([]Job
 	query += ` ORDER BY created_at DESC, rowid DESC LIMIT ?`
 	args = append(args, limit)
 
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	rows, err := s.reader().QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("store: 查询任务失败: %w", err)
 	}
@@ -179,8 +179,17 @@ func (s *Store) ListJobs(ctx context.Context, activeOnly bool, limit int) ([]Job
 	return out, rows.Err()
 }
 
-// DeleteJob 删除一条已结束的任务。进行中的任务不允许删，返回 ErrConflict。
+// DeleteJob 原子删除一条已结束的任务。进行中的任务不允许删，返回 ErrConflict。
 func (s *Store) DeleteJob(ctx context.Context, id string) error {
+	res, err := s.db.ExecContext(ctx,
+		`DELETE FROM jobs WHERE id = ? AND status NOT IN (?, ?)`,
+		id, JobQueued, JobRunning)
+	if err != nil {
+		return fmt.Errorf("store: 删除任务失败: %w", err)
+	}
+	if n, _ := res.RowsAffected(); n > 0 {
+		return nil
+	}
 	j, err := s.GetJob(ctx, id)
 	if err != nil {
 		return err
@@ -188,10 +197,7 @@ func (s *Store) DeleteJob(ctx context.Context, id string) error {
 	if !JobFinished(j.Status) {
 		return ErrConflict
 	}
-	if _, err := s.db.ExecContext(ctx, `DELETE FROM jobs WHERE id = ?`, id); err != nil {
-		return fmt.Errorf("store: 删除任务失败: %w", err)
-	}
-	return nil
+	return ErrJobNotFound
 }
 
 // DeleteFinishedJobs 清空所有已结束的任务，返回删除条数。

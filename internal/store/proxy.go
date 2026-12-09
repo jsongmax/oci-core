@@ -56,6 +56,9 @@ const proxyColumns = `id, label, scheme, host, port, username,
 // ErrProxyExists 表示同一个出口已经录过了。
 var ErrProxyExists = i18n.Err("store.proxy_exists")
 
+// ErrProxyDisabled 表示代理已被停用；建连必须失败关闭，绝不能静默回落直连。
+var ErrProxyDisabled = i18n.Err("store.proxy_disabled")
+
 // CreateProxy 落库一条代理，密码加密存储。
 func (s *Store) CreateProxy(ctx context.Context, p proxypool.Parsed) (*Proxy, error) {
 	id, err := newID()
@@ -80,7 +83,7 @@ func (s *Store) CreateProxy(ctx context.Context, p proxypool.Parsed) (*Proxy, er
 		id, p.Label, p.Scheme, p.Host, p.Port, p.Username,
 		cipher, nonce, now, now)
 	if err != nil {
-		if strings.Contains(err.Error(), "UNIQUE constraint failed") {
+		if isUniqueViolation(err) {
 			return nil, ErrProxyExists
 		}
 		return nil, fmt.Errorf("store: 写入代理失败: %w", err)
@@ -90,7 +93,7 @@ func (s *Store) CreateProxy(ctx context.Context, p proxypool.Parsed) (*Proxy, er
 
 // GetProxy 按 id 取一条。
 func (s *Store) GetProxy(ctx context.Context, id string) (*Proxy, error) {
-	row := s.db.QueryRowContext(ctx,
+	row := s.reader().QueryRowContext(ctx,
 		`SELECT `+proxyColumns+` FROM proxies WHERE id = ?`, id)
 	p, _, _, err := scanProxy(row)
 	if err != nil {
@@ -104,7 +107,7 @@ func (s *Store) GetProxy(ctx context.Context, id string) (*Proxy, error) {
 
 // ListProxies 返回全部代理，按备注名与地址排序，顺序稳定。
 func (s *Store) ListProxies(ctx context.Context) ([]Proxy, error) {
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := s.reader().QueryContext(ctx,
 		`SELECT `+proxyColumns+` FROM proxies ORDER BY label, host, port`)
 	if err != nil {
 		return nil, fmt.Errorf("store: 查询代理失败: %w", err)
@@ -126,7 +129,7 @@ func (s *Store) ListProxies(ctx context.Context) ([]Proxy, error) {
 //
 // 这是密码明文唯一出现的地方，返回值不该被记日志、不该进 API 响应。
 func (s *Store) ProxyURL(ctx context.Context, id string) (string, error) {
-	row := s.db.QueryRowContext(ctx,
+	row := s.reader().QueryRowContext(ctx,
 		`SELECT `+proxyColumns+` FROM proxies WHERE id = ?`, id)
 	p, cipher, nonce, err := scanProxy(row)
 	if err != nil {
@@ -134,6 +137,10 @@ func (s *Store) ProxyURL(ctx context.Context, id string) (string, error) {
 			return "", ErrNotFound
 		}
 		return "", err
+	}
+
+	if !p.Enabled {
+		return "", ErrProxyDisabled
 	}
 
 	parsed := proxypool.Parsed{
@@ -159,7 +166,7 @@ type ProxyUpdate struct {
 
 // UpdateProxy 修改一条代理。
 func (s *Store) UpdateProxy(ctx context.Context, id string, up ProxyUpdate) (*Proxy, error) {
-	sets := []string{"updated_at = ?"}
+	sets := []string{"updated_at = MAX(updated_at + 1, ?)"}
 	args := []any{nowUnix()}
 	add := func(clause string, v any) {
 		sets = append(sets, clause)
@@ -202,7 +209,7 @@ func (s *Store) UpdateProxy(ctx context.Context, id string, up ProxyUpdate) (*Pr
 	// 却不动账号行，那些账号会继续用**旧密码**建好的连接，直到下次
 	// 账号本身被改动为止——表现是"密码明明改对了还是 407"。
 	if _, err := s.db.ExecContext(ctx,
-		`UPDATE accounts SET updated_at = ? WHERE proxy_id = ?`, nowUnix(), id); err != nil {
+		`UPDATE accounts SET updated_at = MAX(updated_at + 1, ?) WHERE proxy_id = ?`, nowUnix(), id); err != nil {
 		return nil, fmt.Errorf("store: 刷新账号连接失效标记失败: %w", err)
 	}
 	return s.GetProxy(ctx, id)
@@ -286,7 +293,7 @@ func (s *Store) migrateLegacyProxies(ctx context.Context) (changed int, err erro
 // 只供建连兜底使用，返回值含明文密码，不该进日志或 API 响应。
 func (s *Store) LegacyProxyURL(ctx context.Context, accountID string) (string, error) {
 	var stored string
-	err := s.db.QueryRowContext(ctx, `SELECT proxy_url FROM accounts WHERE id = ?`, accountID).Scan(&stored)
+	err := s.reader().QueryRowContext(ctx, `SELECT proxy_url FROM accounts WHERE id = ?`, accountID).Scan(&stored)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", ErrNotFound
 	}
@@ -323,7 +330,7 @@ func (s *Store) adoptProxyURL(ctx context.Context, raw, label, accountID string)
 		return "", false, err
 	}
 
-	if err := s.db.QueryRowContext(ctx,
+	if err := s.reader().QueryRowContext(ctx,
 		`SELECT id FROM proxies WHERE scheme = ? AND host = ? AND port = ? AND username = ?`,
 		parsed.Scheme, parsed.Host, parsed.Port, parsed.Username).Scan(&id); err != nil {
 		return "", false, fmt.Errorf("store: 查询已有代理失败: %w", err)
@@ -367,30 +374,32 @@ func (s *Store) RecordProxyCheck(ctx context.Context, id string, r proxypool.Che
 // 仍被账号绑定时拒绝：静默解绑会让那个账号在用户不知情的情况下
 // 回落到本机直连——而用代理的全部目的就是不要那样。
 func (s *Store) DeleteProxy(ctx context.Context, id string) error {
-	var bound int
-	if err := s.db.QueryRowContext(ctx,
-		`SELECT COUNT(*) FROM accounts WHERE proxy_id = ?`, id).Scan(&bound); err != nil {
-		return fmt.Errorf("store: 检查代理绑定失败: %w", err)
-	}
-	if bound > 0 {
-		return i18n.Err("store.proxy_still_bound", bound)
-	}
+	return s.inTx(ctx, func(tx *sql.Tx) error {
+		var bound int
+		if err := tx.QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM accounts WHERE proxy_id = ?`, id).Scan(&bound); err != nil {
+			return fmt.Errorf("store: 检查代理绑定失败: %w", err)
+		}
+		if bound > 0 {
+			return i18n.Err("store.proxy_still_bound", bound)
+		}
 
-	res, err := s.db.ExecContext(ctx, `DELETE FROM proxies WHERE id = ?`, id)
-	if err != nil {
-		return fmt.Errorf("store: 删除代理失败: %w", err)
-	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return ErrNotFound
-	}
-	return nil
+		res, err := tx.ExecContext(ctx, `DELETE FROM proxies WHERE id = ?`, id)
+		if err != nil {
+			return fmt.Errorf("store: 删除代理失败: %w", err)
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return ErrNotFound
+		}
+		return nil
+	})
 }
 
 /* ---------- 绑定 ---------- */
 
 // ProxyBindings 返回 accountID -> proxyID 的映射，只含已绑定的账号。
 func (s *Store) ProxyBindings(ctx context.Context) (map[string]string, error) {
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := s.reader().QueryContext(ctx,
 		`SELECT id, proxy_id FROM accounts WHERE proxy_id IS NOT NULL AND proxy_id != ''`)
 	if err != nil {
 		return nil, fmt.Errorf("store: 查询代理绑定失败: %w", err)
@@ -416,39 +425,54 @@ func (s *Store) ProxyBindings(ctx context.Context) (map[string]string, error) {
 func (s *Store) BindProxy(ctx context.Context, accountID, proxyID string) error {
 	proxyID = strings.TrimSpace(proxyID)
 
-	if proxyID != "" {
-		if _, err := s.GetProxy(ctx, proxyID); err != nil {
-			return err
-		}
-		bindings, err := s.ProxyBindings(ctx)
-		if err != nil {
-			return err
-		}
-		if dup := proxypool.DuplicateOf(bindings, proxyID, accountID); len(dup) > 0 {
-			return proxypool.ErrDuplicateBinding
-		}
-	}
+	return s.inTx(ctx, func(tx *sql.Tx) error {
+		if proxyID != "" {
+			var exists int
+			err := tx.QueryRowContext(ctx,
+				`SELECT 1 FROM proxies WHERE id = ?`, proxyID).Scan(&exists)
+			if errors.Is(err, sql.ErrNoRows) {
+				return ErrNotFound
+			}
+			if err != nil {
+				return fmt.Errorf("store: 查询代理失败: %w", err)
+			}
 
-	var val any
-	if proxyID != "" {
-		val = proxyID
-	}
-	res, err := s.db.ExecContext(ctx,
-		`UPDATE accounts SET proxy_id = ?, updated_at = ? WHERE id = ?`,
-		val, nowUnix(), accountID)
-	if err != nil {
-		return fmt.Errorf("store: 绑定代理失败: %w", err)
-	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return ErrNotFound
-	}
-	return nil
+			var otherID string
+			err = tx.QueryRowContext(ctx,
+				`SELECT id FROM accounts WHERE proxy_id = ? AND id != ? LIMIT 1`,
+				proxyID, accountID).Scan(&otherID)
+			if err == nil {
+				return proxypool.ErrDuplicateBinding
+			}
+			if !errors.Is(err, sql.ErrNoRows) {
+				return fmt.Errorf("store: 查询代理绑定失败: %w", err)
+			}
+		}
+
+		var val any
+		if proxyID != "" {
+			val = proxyID
+		}
+		res, err := tx.ExecContext(ctx,
+			`UPDATE accounts SET proxy_id = ?, updated_at = MAX(updated_at + 1, ?) WHERE id = ?`,
+			val, nowUnix(), accountID)
+		if err != nil {
+			if isUniqueViolation(err) {
+				return proxypool.ErrDuplicateBinding
+			}
+			return fmt.Errorf("store: 绑定代理失败: %w", err)
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return ErrNotFound
+		}
+		return nil
+	})
 }
 
 // AccountProxyID 返回账号绑定的代理 id，未绑定时为空串。
 func (s *Store) AccountProxyID(ctx context.Context, accountID string) (string, error) {
 	var id sql.NullString
-	err := s.db.QueryRowContext(ctx,
+	err := s.reader().QueryRowContext(ctx,
 		`SELECT proxy_id FROM accounts WHERE id = ?`, accountID).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", ErrNotFound

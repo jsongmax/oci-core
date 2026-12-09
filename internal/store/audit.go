@@ -91,7 +91,7 @@ func (s *Store) ListAudit(ctx context.Context, f AuditFilter) ([]AuditEntry, boo
 	// 多取一条用来判断还有没有下一页，返回前再丢掉。
 	args = append(args, limit+1)
 
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.reader().QueryContext(ctx, `
 		SELECT id, user_id, action, account_id, target, detail, ip, result, created_at
 		FROM audit_logs WHERE `+strings.Join(where, " AND ")+`
 		ORDER BY id DESC LIMIT ?`, args...)
@@ -145,7 +145,7 @@ func (s *Store) EachAudit(ctx context.Context, f AuditFilter, fn func(AuditEntry
 		args = append(args, f.Action)
 	}
 
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.reader().QueryContext(ctx, `
 		SELECT id, user_id, action, account_id, target, detail, ip, result, created_at
 		FROM audit_logs WHERE `+strings.Join(where, " AND ")+`
 		ORDER BY id DESC`, args...)
@@ -175,6 +175,10 @@ func (s *Store) EachAudit(ctx context.Context, f AuditFilter, fn func(AuditEntry
 func (s *Store) CountAudit(ctx context.Context, f AuditFilter) (int64, error) {
 	where := []string{"1=1"}
 	args := []any{}
+	if f.UserID != "" {
+		where = append(where, "user_id = ?")
+		args = append(args, f.UserID)
+	}
 	if f.AccountID != "" {
 		where = append(where, "account_id = ?")
 		args = append(args, f.AccountID)
@@ -184,7 +188,7 @@ func (s *Store) CountAudit(ctx context.Context, f AuditFilter) (int64, error) {
 		args = append(args, f.Action)
 	}
 	var n int64
-	err := s.db.QueryRowContext(ctx,
+	err := s.reader().QueryRowContext(ctx,
 		`SELECT COUNT(*) FROM audit_logs WHERE `+strings.Join(where, " AND "), args...).Scan(&n)
 	if err != nil {
 		return 0, fmt.Errorf("store: 统计审计日志失败: %w", err)

@@ -239,7 +239,7 @@ func (s *Store) CreateAccount(ctx context.Context, in NewAccount) (*Account, err
 
 // ListAccounts 返回全部账号，按创建时间升序——这样身份色的分配顺序稳定可预期。
 func (s *Store) ListAccounts(ctx context.Context) ([]Account, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT `+accountColumns+` FROM accounts ORDER BY created_at ASC`)
+	rows, err := s.reader().QueryContext(ctx, `SELECT `+accountColumns+` FROM accounts ORDER BY created_at ASC`)
 	if err != nil {
 		return nil, fmt.Errorf("store: 查询账号列表失败: %w", err)
 	}
@@ -258,7 +258,7 @@ func (s *Store) ListAccounts(ctx context.Context) ([]Account, error) {
 
 // GetAccount 按 ID 取回账号。
 func (s *Store) GetAccount(ctx context.Context, id string) (*Account, error) {
-	row := s.db.QueryRowContext(ctx, `SELECT `+accountColumns+` FROM accounts WHERE id = ?`, id)
+	row := s.reader().QueryRowContext(ctx, `SELECT `+accountColumns+` FROM accounts WHERE id = ?`, id)
 	a, err := scanAccount(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
@@ -273,7 +273,7 @@ func (s *Store) UpdateAccount(ctx context.Context, id string, up AccountUpdate) 
 		return nil, err
 	}
 
-	sets := []string{"updated_at = ?"}
+	sets := []string{"updated_at = MAX(updated_at + 1, ?)"}
 	args := []any{nowUnix()}
 
 	add := func(clause string, value any) {
@@ -390,7 +390,7 @@ func (s *Store) Credentials(ctx context.Context, id string) (*ociclient.Credenti
 		ciphertext, nonce               []byte
 		tenancy, user, fingerprint, reg string
 	)
-	row := s.db.QueryRowContext(ctx, `
+	row := s.reader().QueryRowContext(ctx, `
 		SELECT key_ciphertext, key_nonce, tenancy_ocid, user_ocid, fingerprint, default_region
 		FROM accounts WHERE id = ?`, id)
 	if err := row.Scan(&ciphertext, &nonce, &tenancy, &user, &fingerprint, &reg); err != nil {
@@ -419,11 +419,14 @@ func (s *Store) Credentials(ctx context.Context, id string) (*ociclient.Credenti
 }
 
 // SetAccountStatus 记录一次连通性校验的结果。
+//
+// 刻意不推进 updated_at：ociconn 按账号 updated_at 判断凭据与代理缓存是否失效，
+// 仅写连通性状态却推进 updated_at 会导致每轮后台同步或巡检都把健康客户端的连接池作废重建。
 func (s *Store) SetAccountStatus(ctx context.Context, id, status, message string) error {
 	now := nowUnix()
 	res, err := s.db.ExecContext(ctx, `
-		UPDATE accounts SET status = ?, status_message = ?, last_checked_at = ?, updated_at = ?
-		WHERE id = ?`, status, message, now, now, id)
+		UPDATE accounts SET status = ?, status_message = ?, last_checked_at = ?
+		WHERE id = ?`, status, message, now, id)
 	if err != nil {
 		return fmt.Errorf("store: 更新账号状态失败: %w", err)
 	}
@@ -438,7 +441,7 @@ func (s *Store) SetAccountStatus(ctx context.Context, id, status, message string
 // 简单的"取最小未用序号"在删除账号后会造成颜色反复复用，
 // 按使用次数挑选能让色彩分布在增删之后依然均匀。
 func (s *Store) nextColorIndex(ctx context.Context) (int, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT color_index, COUNT(*) FROM accounts GROUP BY color_index`)
+	rows, err := s.reader().QueryContext(ctx, `SELECT color_index, COUNT(*) FROM accounts GROUP BY color_index`)
 	if err != nil {
 		return 0, fmt.Errorf("store: 统计身份色失败: %w", err)
 	}
@@ -522,10 +525,12 @@ type AccountIdentity struct {
 // SetAccountIdentity 记录校验时探测到的租户信息。
 //
 // 空字段一律不覆盖已有值：某次校验因为权限不足没取到邮箱，
-// 不该把上次成功取到的值抹掉。
+// 不该把上次成功取到的值抹掉。同样不推进 updated_at，避免无故作废 ociconn 连接池。
 func (s *Store) SetAccountIdentity(ctx context.Context, id string, in AccountIdentity) error {
-	sets := []string{"updated_at = ?"}
-	args := []any{nowUnix()}
+	var (
+		sets []string
+		args []any
+	)
 
 	if len(in.Regions) > 0 {
 		sets = append(sets, "subscribed_regions = ?")
@@ -559,7 +564,7 @@ func (s *Store) SetAccountIdentity(ctx context.Context, id string, in AccountIde
 		sets = append(sets, "subscription_ends_at = ?")
 		args = append(args, in.SubscriptionEndsAt.Unix())
 	}
-	if len(sets) == 1 {
+	if len(sets) == 0 {
 		return nil
 	}
 
@@ -634,7 +639,7 @@ func (s *Store) SetAccountPermissions(ctx context.Context, id string, summary, r
 // AccountPermissions 返回最近一次权限自检的完整报告。从未自检时返回 nil。
 func (s *Store) AccountPermissions(ctx context.Context, id string) (json.RawMessage, error) {
 	var report string
-	err := s.db.QueryRowContext(ctx, `SELECT perm_report FROM accounts WHERE id = ?`, id).Scan(&report)
+	err := s.reader().QueryRowContext(ctx, `SELECT perm_report FROM accounts WHERE id = ?`, id).Scan(&report)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
