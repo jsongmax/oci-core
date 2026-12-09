@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/url"
+	"strconv"
 	"time"
 
 	"ocicore/internal/i18n"
@@ -211,14 +212,44 @@ func (c *Client) ListBootVolumeAttachments(ctx context.Context, region, compartm
 
 // ListVolumes 列出块存储卷。
 func (c *Client) ListVolumes(ctx context.Context, region, compartmentID string) ([]Volume, error) {
+	return c.listVolumes(ctx, region, compartmentID, 0)
+}
+
+// ListVolumesLimit 按指定单页上限取回第一页块存储卷（如权限只读探测传 limit=1）。
+func (c *Client) ListVolumesLimit(ctx context.Context, region, compartmentID string, limit int) ([]Volume, error) {
+	if limit <= 0 {
+		limit = 1
+	}
+	return c.listVolumes(ctx, region, compartmentID, limit)
+}
+
+func (c *Client) listVolumes(ctx context.Context, region, compartmentID string, limit int) ([]Volume, error) {
 	if compartmentID == "" {
 		compartmentID = c.creds.TenancyOCID
 	}
+	effectiveRegion := orString(region, c.creds.Region)
 	query := url.Values{}
 	query.Set("compartmentId", compartmentID)
+	if limit > 0 {
+		query.Set("limit", strconv.Itoa(limit))
+		out := make([]Volume, 0, limit)
+		_, err := c.Do(ctx, Request{
+			Method:  http.MethodGet,
+			Service: ServiceCore,
+			Path:    "/volumes",
+			Region:  region,
+			Query:   query,
+		}, &out)
+		if err != nil {
+			return nil, err
+		}
+		for i := range out {
+			out[i].Region = effectiveRegion
+		}
+		return out, nil
+	}
 	query.Set("limit", "100")
 
-	effectiveRegion := orString(region, c.creds.Region)
 	// 用空切片而不是 nil：nil 会被序列化成 JSON null，前端拿到 null
 	// 再去 .forEach 就直接抛异常。列表接口永远返回列表。
 	all := make([]Volume, 0)

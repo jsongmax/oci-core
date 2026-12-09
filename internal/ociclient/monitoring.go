@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
 )
 
@@ -71,6 +72,15 @@ type MetricQuery struct {
 
 // SummarizeMetrics 查询监控数据。
 func (c *Client) SummarizeMetrics(ctx context.Context, q MetricQuery) ([]MetricSeries, error) {
+	if !isValidMQLIdent(q.Namespace) {
+		return nil, fmt.Errorf("ociclient: invalid monitoring namespace %q", q.Namespace)
+	}
+	if q.Resolution != "" && !isValidMQLIdent(q.Resolution) {
+		return nil, fmt.Errorf("ociclient: invalid monitoring resolution %q", q.Resolution)
+	}
+	if strings.ContainsAny(q.Query, "\r\n\x00") {
+		return nil, fmt.Errorf("ociclient: monitoring query contains illegal control characters")
+	}
 	compartment := q.CompartmentID
 	if compartment == "" {
 		compartment = c.creds.TenancyOCID
@@ -103,18 +113,65 @@ func (c *Client) SummarizeMetrics(ctx context.Context, q MetricQuery) ([]MetricS
 	return out, nil
 }
 
-// InstanceMetricQuery 为单台实例拼出 MQL 查询串。
+// InstanceMetricQuery 为单台实例拼出经过标识符净化的安全 MQL 查询串。
 //
 // interval 决定采样粒度（1m/5m/1h）；aggregation 是聚合函数（mean/max/rate）。
 // 流量类指标用 rate() 才能得到"每秒字节数"，用 mean() 得到的是原始计数器均值。
+// 所有参数都会严格过滤引号、括号与花括号等 MQL 语法元字符，防止表达式注入。
 func InstanceMetricQuery(metricName, instanceOCID, interval, aggregation string) string {
-	return fmt.Sprintf(`%s[%s]{resourceId = "%s"}.%s()`,
-		metricName, interval, instanceOCID, aggregation)
+	metric := sanitizeMQLIdent(metricName, "InvalidMetric")
+	win := sanitizeMQLIdent(interval, "1m")
+	agg := sanitizeMQLIdent(aggregation, DefaultAggregationFor(metric))
+	resID := sanitizeMQLResourceID(instanceOCID)
+	return fmt.Sprintf(`%s[%s]{resourceId = "%s"}.%s()`, metric, win, resID, agg)
 }
 
-// VnicMetricQuery 为单块网卡拼出 MQL 查询串，按 interval 求和得到每个窗口的字节数。
+// VnicMetricQuery 为单块网卡拼出经过标识符净化的安全 MQL 查询串，按 interval 求和得到每个窗口的字节数。
 func VnicMetricQuery(metricName, vnicOCID, interval string) string {
-	return fmt.Sprintf(`%s[%s]{resourceId = "%s"}.sum()`, metricName, interval, vnicOCID)
+	metric := sanitizeMQLIdent(metricName, "InvalidMetric")
+	win := sanitizeMQLIdent(interval, "1m")
+	resID := sanitizeMQLResourceID(vnicOCID)
+	return fmt.Sprintf(`%s[%s]{resourceId = "%s"}.sum()`, metric, win, resID)
+}
+
+func isValidMQLIdent(s string) bool {
+	if s == "" || len(s) > 128 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_') {
+			return false
+		}
+	}
+	return true
+}
+
+func sanitizeMQLIdent(s, fallback string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s) && b.Len() < 128; i++ {
+		ch := s[i]
+		if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' {
+			b.WriteByte(ch)
+		}
+	}
+	if b.Len() == 0 {
+		return fallback
+	}
+	return b.String()
+}
+
+func sanitizeMQLResourceID(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s) && b.Len() < 256; i++ {
+		ch := s[i]
+		if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '.' || ch == '_' || ch == '-' {
+			b.WriteByte(ch)
+		}
+	}
+	return b.String()
 }
 
 // DefaultAggregationFor 返回某指标的推荐聚合方式。

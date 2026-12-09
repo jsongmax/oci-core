@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -16,6 +17,7 @@ import (
 	"time"
 
 	"ocicore/internal/i18n"
+	"ocicore/internal/netguard"
 )
 
 // maxResponseBytes 限制单次响应的读取上限，避免异常响应耗尽内存。
@@ -106,6 +108,42 @@ func (c *Client) TenancyOCID() string { return c.creds.TenancyOCID }
 // UserOCID 返回 IAM 用户 OCID。
 func (c *Client) UserOCID() string { return c.creds.UserOCID }
 
+// Close 关闭底层 HTTP 传输层的空闲连接，供缓存淘汰旧客户端时释放套接字。
+func (c *Client) Close() {
+	if c != nil && c.http != nil {
+		c.http.CloseIdleConnections()
+	}
+}
+
+type noThrottleRetryKey struct{}
+type ifMatchKey struct{}
+
+// WithNoThrottleRetry 返回一个标记了"不对 429 自动睡眠重试"的 context。
+// 供拥有自身退避与持久化排期的后台调度器（守候、容量监控）包裹整轮调用，
+// 避免底层 5 分钟级的退避睡眠把单轮超时耗尽。
+func WithNoThrottleRetry(ctx context.Context) context.Context {
+	return context.WithValue(ctx, noThrottleRetryKey{}, true)
+}
+
+func hasNoThrottleRetry(ctx context.Context) bool {
+	v, _ := ctx.Value(noThrottleRetryKey{}).(bool)
+	return v
+}
+
+// WithIfMatch 返回附带乐观锁 If-Match 预期的 context，供保持原有签名的更新方法（如 UpdateRouteTable / UpdateSecurityList）附加条件请求头。
+func WithIfMatch(ctx context.Context, etag string) context.Context {
+	etag = strings.TrimSpace(etag)
+	if etag == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, ifMatchKey{}, etag)
+}
+
+func ifMatchFromContext(ctx context.Context) string {
+	v, _ := ctx.Value(ifMatchKey{}).(string)
+	return v
+}
+
 // Request 描述一次 OCI API 调用。
 type Request struct {
 	Method  string
@@ -123,19 +161,26 @@ type Request struct {
 	// 不该无条件相信（同 region.go 里对区域名的处理）。
 	BaseURL string
 	Query   url.Values
+	// Headers 携带附加 HTTP 请求头（例如乐观锁 If-Match）。
+	Headers map[string]string
 	// Body 会被序列化为 JSON。为 nil 表示无请求体。
 	Body any
 	// NoConflictRetry 为 true 时，不在底层对 409 Conflict 做长退避重试，
 	// 交由上层（如 netsvc 的冲突重试循环）或调用方自行处理。
 	NoConflictRetry bool
+	// NoThrottleRetry 为 true 时，遇到 429 ClassThrottled 立即返回给上层调度器，
+	// 不在底层阻塞睡眠退避。
+	NoThrottleRetry bool
 }
 
-// Response 携带调用方偶尔需要的响应元数据（分页游标、请求 ID）。
+// Response 携带调用方偶尔需要的响应元数据（分页游标、请求 ID、资源版本 ETag）。
 type Response struct {
 	StatusCode   int
 	OpcRequestID string
 	// NextPage 是分页游标，为空表示已到最后一页。
 	NextPage string
+	// ETag 来自响应头 etag，供后续 PUT 更新携带 If-Match 做乐观并发控制。
+	ETag string
 }
 
 // Do 执行一次 API 调用，并把 JSON 响应体解码到 out（out 为 nil 时丢弃响应体）。
@@ -156,6 +201,8 @@ func (c *Client) Do(ctx context.Context, req Request, out any) (*Response, error
 		retryToken = newRetryToken()
 	}
 
+	noThrottleRetry := req.NoThrottleRetry || hasNoThrottleRetry(ctx)
+
 	// 走绝对地址的端点（Identity Domains）不参与区域拼接。
 	if req.BaseURL != "" {
 		base, err := oracleBaseURL(req.BaseURL)
@@ -166,7 +213,7 @@ func (c *Client) Do(ctx context.Context, req Request, out any) (*Response, error
 		if len(req.Query) > 0 {
 			target += "?" + req.Query.Encode()
 		}
-		return c.doTarget(ctx, req.Method, target, payload, req.NoConflictRetry, retryToken, out)
+		return c.doTarget(ctx, req.Method, target, payload, req.Headers, req.NoConflictRetry, noThrottleRetry, retryToken, out)
 	}
 
 	region := req.Region
@@ -192,7 +239,7 @@ func (c *Client) Do(ctx context.Context, req Request, out any) (*Response, error
 	if len(req.Query) > 0 {
 		target += "?" + req.Query.Encode()
 	}
-	return c.doTarget(ctx, req.Method, target, payload, req.NoConflictRetry, retryToken, out)
+	return c.doTarget(ctx, req.Method, target, payload, req.Headers, req.NoConflictRetry, noThrottleRetry, retryToken, out)
 }
 
 // newRetryToken 生成一次逻辑调用的幂等标识（OCI 的 opc-retry-token）。
@@ -220,27 +267,39 @@ func newRetryToken() string {
 //
 // retryToken 为空表示本次调用不需要幂等标识（只读调用）；非空时同一
 // 次逻辑调用的每次尝试都带同一个 token，见 newRetryToken。
-func (c *Client) doTarget(ctx context.Context, method, target string, payload []byte, noConflictRetry bool, retryToken string, out any) (*Response, error) {
+func (c *Client) doTarget(ctx context.Context, method, target string, payload []byte, headers map[string]string, noConflictRetry, noThrottleRetry bool, retryToken string, out any) (*Response, error) {
 	for attempt := 0; ; attempt++ {
-		resp, err := c.attempt(ctx, method, target, payload, retryToken, out)
+		if attempt > 0 && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		resp, err := c.attemptWithHeaders(ctx, method, target, payload, headers, retryToken, out)
 		if err == nil {
 			return resp, nil
 		}
-		// 认证、权限、配额类错误重试多少次都是一样的结果，立刻返回。
+		// 调用方 context 已取消或超时时立刻中止重试。
+		if ctx.Err() != nil {
+			return nil, err
+		}
+		// 认证、权限、配额、容量不足类错误重试多少次都是一样的结果，立刻返回。
 		if attempt >= c.maxRetries || !IsRetryable(err) {
 			return nil, err
 		}
-		if noConflictRetry {
-			if apiErr, ok := AsAPIError(err); ok && apiErr.Class == ClassConflict {
+		if apiErr, ok := AsAPIError(err); ok {
+			if noConflictRetry && apiErr.Class == ClassConflict {
+				return nil, err
+			}
+			if noThrottleRetry && apiErr.Class == ClassThrottled {
 				return nil, err
 			}
 		}
-		// 退避期间必须尊重 context：用户关掉页面时应立刻停止。
+		// 退避期间必须尊重 context：用户关掉页面或任务被暂停时应立刻停止。
 		wait := backoffFor(err, attempt)
+		timer := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
+			timer.Stop()
 			return nil, ctx.Err()
-		case <-time.After(wait):
+		case <-timer.C:
 		}
 	}
 }
@@ -270,15 +329,14 @@ func oracleBaseURL(raw string) (string, error) {
 	return u.Scheme + "://" + u.Host + strings.TrimSuffix(u.Path, "/"), nil
 }
 
-// oracleHostSuffixes 是允许的端点域名后缀。
+// oracleHostSuffixes 是允许的身份域绝对端点域名后缀。
 //
-// 身份域的地址形如 idcs-xxxx.identity.oraclecloud.com，与常规服务端点
-// 不是一个命名空间，所以单独列。
+// BaseURL 仅用于 Identity Domains（形如 idcs-xxxx.identity.oraclecloud.com）；
+// 严格收窄到 .identity. 子域，避免把带 OCI 签名的请求发往租户可控的对象存储、函数网关或泛 oracle.com 站点。
 var oracleHostSuffixes = []string{
-	".oraclecloud.com",
-	".oraclegovcloud.com",
-	".oraclegovcloud.uk",
-	".oracle.com",
+	".identity.oraclecloud.com",
+	".identity.oraclegovcloud.com",
+	".identity.oraclegovcloud.uk",
 }
 
 func isOracleHost(host string) bool {
@@ -293,6 +351,10 @@ func isOracleHost(host string) bool {
 // attempt 执行单次请求。每次尝试都重新构造并签名——Date 头必须是新鲜的，
 // 陈旧超过 5 分钟的签名会被 OCI 直接拒绝。
 func (c *Client) attempt(ctx context.Context, method, target string, payload []byte, retryToken string, out any) (*Response, error) {
+	return c.attemptWithHeaders(ctx, method, target, payload, nil, retryToken, out)
+}
+
+func (c *Client) attemptWithHeaders(ctx context.Context, method, target string, payload []byte, headers map[string]string, retryToken string, out any) (*Response, error) {
 	var bodyReader io.Reader
 	if payload != nil {
 		bodyReader = bytes.NewReader(payload)
@@ -307,6 +369,11 @@ func (c *Client) attempt(ctx context.Context, method, target string, payload []b
 	if retryToken != "" {
 		httpReq.Header.Set("Opc-Retry-Token", retryToken)
 	}
+	for k, v := range headers {
+		if k != "" && v != "" {
+			httpReq.Header.Set(k, v)
+		}
+	}
 
 	if err := c.signer.Sign(httpReq, payload); err != nil {
 		return nil, err
@@ -320,27 +387,50 @@ func (c *Client) attempt(ctx context.Context, method, target string, payload []b
 
 	httpResp, err := c.http.Do(httpReq)
 	if err != nil {
-		// 网络层失败没有 HTTP 状态码，归为瞬时错误交给重试逻辑。
+		cause := err
+		class := ClassTransient
+		code := "NetworkError"
+		if errors.Is(err, netguard.ErrEgressBlocked) {
+			// 代理出网地址被 netguard 边界守卫拦截属于确定性策略拒绝，绝不睡眠重试。
+			class = ClassBadRequest
+			code = "ProxyEgressBlocked"
+		} else if ctxErr := ctx.Err(); ctxErr != nil {
+			class = ClassUnknown
+			if !errors.Is(cause, ctxErr) {
+				cause = errors.Join(cause, ctxErr)
+			}
+		}
+		// 网络层失败没有 HTTP 状态码；若并非调用方 context 结束，则归为瞬时错误交给重试逻辑。
 		return nil, &APIError{
 			StatusCode: 0,
-			Code:       "NetworkError",
+			Code:       code,
 			Message:    err.Error(),
-			Class:      ClassTransient,
+			Class:      class,
 			Method:     method,
 			URL:        target,
+			Err:        cause,
 		}
 	}
 	defer httpResp.Body.Close()
 
 	body, err := io.ReadAll(io.LimitReader(httpResp.Body, maxResponseBytes))
 	if err != nil {
+		cause := err
+		class := ClassTransient
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			class = ClassUnknown
+			if !errors.Is(cause, ctxErr) {
+				cause = errors.Join(cause, ctxErr)
+			}
+		}
 		return nil, &APIError{
 			StatusCode: httpResp.StatusCode,
 			Code:       "ReadBodyFailed",
 			Message:    err.Error(),
-			Class:      ClassTransient,
+			Class:      class,
 			Method:     method,
 			URL:        target,
+			Err:        cause,
 		}
 	}
 
@@ -348,6 +438,7 @@ func (c *Client) attempt(ctx context.Context, method, target string, payload []b
 		StatusCode:   httpResp.StatusCode,
 		OpcRequestID: httpResp.Header.Get("opc-request-id"),
 		NextPage:     httpResp.Header.Get("opc-next-page"),
+		ETag:         httpResp.Header.Get("etag"),
 	}
 
 	if httpResp.StatusCode >= 400 {
@@ -413,13 +504,23 @@ func parseRetryAfter(v string) time.Duration {
 // P0 的调用都是用户点击触发的单次请求，不存在惊群。
 func backoffFor(err error, attempt int) time.Duration {
 	base := 2 * time.Second
+	max := 2 * time.Minute
 	if apiErr, ok := AsAPIError(err); ok {
 		if b := apiErr.Backoff(); b > 0 {
 			base = b
 		}
+		if apiErr.Class == ClassThrottled && max < 15*time.Minute {
+			max = 15 * time.Minute
+		}
+		if apiErr.RetryAfter > max {
+			max = apiErr.RetryAfter
+		}
+	}
+	if base > max {
+		max = base
 	}
 	wait := base << attempt
-	if max := 2 * time.Minute; wait > max {
+	if wait <= 0 || wait > max {
 		wait = max
 	}
 	return wait

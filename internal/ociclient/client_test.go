@@ -3,6 +3,7 @@ package ociclient
 import (
 	"context"
 	"encoding/hex"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -147,5 +148,140 @@ func TestNewRetryTokenUnique(t *testing.T) {
 			t.Fatalf("token 重复: %q", tok)
 		}
 		seen[tok] = struct{}{}
+	}
+}
+
+func TestDoDoesNotRetryOutOfCapacity(t *testing.T) {
+	var mu sync.Mutex
+	var calls int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		calls++
+		mu.Unlock()
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"code":"InternalError","message":"Out of host capacity."}`))
+	}))
+	defer srv.Close()
+
+	c := testClientWithServer(t, srv)
+	_, err := c.Do(context.Background(), Request{
+		Method:  http.MethodPost,
+		Service: ServiceCore,
+		Path:    "/instances",
+		Region:  "ap-tokyo-1",
+		Body:    map[string]any{"displayName": "arm"},
+	}, nil)
+	apiErr, ok := AsAPIError(err)
+	if !ok || apiErr.Class != ClassOutOfCapacity {
+		t.Fatalf("期望 ClassOutOfCapacity，实际 %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if calls != 1 {
+		t.Fatalf("OutOfCapacity 不应在客户端底层重试，实际请求 %d 次", calls)
+	}
+}
+
+func TestDoAbortsImmediatelyOnContextCancel(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	var mu sync.Mutex
+	var calls int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		calls++
+		mu.Unlock()
+		cancel()
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+
+	c := testClientWithServer(t, srv)
+	start := time.Now()
+	_, err := c.Do(ctx, Request{
+		Method:  http.MethodGet,
+		Service: ServiceCore,
+		Path:    "/instances",
+		Region:  "ap-tokyo-1",
+	}, nil)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("取消后错误链应包含 context.Canceled，实际 %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Errorf("取消后应立即退出，实际耗时 %v", elapsed)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if calls != 1 {
+		t.Errorf("取消后不应重试，实际请求 %d 次", calls)
+	}
+}
+
+func TestBackoffForNeverClampsThrottledOrRetryAfterBelowFloor(t *testing.T) {
+	throttled := &APIError{Class: ClassThrottled}
+	if got := backoffFor(throttled, 0); got != 5*time.Minute {
+		t.Errorf("429 首次退避 = %v，期望 5m（绝不能被压到 2m）", got)
+	}
+	if got := backoffFor(throttled, 1); got != 10*time.Minute {
+		t.Errorf("429 二次退避 = %v，期望 10m", got)
+	}
+	if got := backoffFor(throttled, 2); got != 15*time.Minute {
+		t.Errorf("429 三次退避 = %v，期望封顶 15m", got)
+	}
+
+	throttledHeader := &APIError{Class: ClassThrottled, RetryAfter: 8 * time.Minute}
+	if got := backoffFor(throttledHeader, 0); got != 8*time.Minute {
+		t.Errorf("429 带 Retry-After=8m 时退避 = %v，期望 8m", got)
+	}
+
+	transientHeader := &APIError{Class: ClassTransient, RetryAfter: 4 * time.Minute}
+	if got := backoffFor(transientHeader, 0); got != 4*time.Minute {
+		t.Errorf("503 带 Retry-After=4m 时退避 = %v，期望 4m（绝不能被压到 2m）", got)
+	}
+}
+
+func TestDoNoThrottleRetryReturnsImmediately(t *testing.T) {
+	var mu sync.Mutex
+	var calls int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		calls++
+		mu.Unlock()
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"code":"TooManyRequests","message":"slow down"}`))
+	}))
+	defer srv.Close()
+
+	c := testClientWithServer(t, srv)
+
+	start := time.Now()
+	_, err := c.Do(context.Background(), Request{
+		Method:          http.MethodPost,
+		Service:         ServiceCore,
+		Path:            "/computeCapacityReports",
+		Region:          "ap-tokyo-1",
+		NoThrottleRetry: true,
+	}, nil)
+	if apiErr, ok := AsAPIError(err); !ok || apiErr.Class != ClassThrottled {
+		t.Fatalf("期望立即返回 ClassThrottled，实际 %v", err)
+	}
+	if time.Since(start) > 2*time.Second {
+		t.Fatalf("NoThrottleRetry 不应睡眠退避")
+	}
+
+	ctx := WithNoThrottleRetry(context.Background())
+	_, err = c.Do(ctx, Request{
+		Method:  http.MethodPost,
+		Service: ServiceCore,
+		Path:    "/computeCapacityReports",
+		Region:  "ap-tokyo-1",
+	}, nil)
+	if apiErr, ok := AsAPIError(err); !ok || apiErr.Class != ClassThrottled {
+		t.Fatalf("WithNoThrottleRetry 期望立即返回 ClassThrottled，实际 %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if calls != 2 {
+		t.Errorf("两次禁限流重试调用应各发 1 次请求，实际共 %d 次", calls)
 	}
 }

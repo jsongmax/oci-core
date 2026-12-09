@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"strconv"
 )
 
 // OCI 服务名，用于查询限额。
@@ -76,16 +77,40 @@ type LimitDefinition struct {
 
 // ListLimitValues 列出某服务的限额配置。limitName 留空则返回全部。
 func (c *Client) ListLimitValues(ctx context.Context, region, compartmentID, serviceName, limitName string) ([]LimitValue, error) {
+	return c.listLimitValues(ctx, region, compartmentID, serviceName, limitName, 0)
+}
+
+// ListLimitValuesLimit 按指定单页上限取回第一页限额配置（如权限探测传 limit=1）。
+func (c *Client) ListLimitValuesLimit(ctx context.Context, region, compartmentID, serviceName, limitName string, limit int) ([]LimitValue, error) {
+	if limit <= 0 {
+		limit = 1
+	}
+	return c.listLimitValues(ctx, region, compartmentID, serviceName, limitName, limit)
+}
+
+func (c *Client) listLimitValues(ctx context.Context, region, compartmentID, serviceName, limitName string, limit int) ([]LimitValue, error) {
 	if compartmentID == "" {
 		compartmentID = c.creds.TenancyOCID
 	}
 	query := url.Values{}
 	query.Set("compartmentId", compartmentID)
 	query.Set("serviceName", serviceName)
-	query.Set("limit", "100")
 	if limitName != "" {
 		query.Set("name", limitName)
 	}
+	if limit > 0 {
+		query.Set("limit", strconv.Itoa(limit))
+		out := make([]LimitValue, 0, limit)
+		_, err := c.Do(ctx, Request{
+			Method: http.MethodGet, Service: ServiceLimits, Path: "/limitValues",
+			Region: region, Query: query,
+		}, &out)
+		if err != nil {
+			return nil, err
+		}
+		return out, nil
+	}
+	query.Set("limit", "100")
 
 	// 用空切片而不是 nil：nil 会被序列化成 JSON null，前端拿到 null
 	// 再去 .forEach 就直接抛异常。列表接口永远返回列表。

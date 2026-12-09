@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/url"
+	"strconv"
+	"strings"
 	"time"
 )
 
@@ -83,6 +85,7 @@ type RouteTable struct {
 	DisplayName    string      `json:"displayName"`
 	RouteRules     []RouteRule `json:"routeRules"`
 	LifecycleState string      `json:"lifecycleState"`
+	ETag           string      `json:"-"`
 }
 
 // PortRange 是端口区间。
@@ -141,6 +144,7 @@ type SecurityList struct {
 	IngressSecurityRules []IngressSecurityRule `json:"ingressSecurityRules"`
 	EgressSecurityRules  []EgressSecurityRule  `json:"egressSecurityRules"`
 	LifecycleState       string                `json:"lifecycleState"`
+	ETag                 string                `json:"-"`
 }
 
 // Vnic 是虚拟网卡，公网 IP 与私网 IP 都挂在它上面。
@@ -202,14 +206,41 @@ type Ipv6 struct {
 
 // ListVcns 列出虚拟云网络。
 func (c *Client) ListVcns(ctx context.Context, region, compartmentID string) ([]Vcn, error) {
+	return c.listVcns(ctx, region, compartmentID, 0)
+}
+
+// ListVcnsLimit 按指定单页上限取回第一页虚拟云网络（如权限只读探测传 limit=1）。
+func (c *Client) ListVcnsLimit(ctx context.Context, region, compartmentID string, limit int) ([]Vcn, error) {
+	if limit <= 0 {
+		limit = 1
+	}
+	return c.listVcns(ctx, region, compartmentID, limit)
+}
+
+func (c *Client) listVcns(ctx context.Context, region, compartmentID string, limit int) ([]Vcn, error) {
 	if compartmentID == "" {
 		compartmentID = c.creds.TenancyOCID
 	}
+	effectiveRegion := orString(region, c.creds.Region)
 	query := url.Values{}
 	query.Set("compartmentId", compartmentID)
+	if limit > 0 {
+		query.Set("limit", strconv.Itoa(limit))
+		out := make([]Vcn, 0, limit)
+		_, err := c.Do(ctx, Request{
+			Method: http.MethodGet, Service: ServiceCore, Path: "/vcns",
+			Region: region, Query: query,
+		}, &out)
+		if err != nil {
+			return nil, err
+		}
+		for i := range out {
+			out[i].Region = effectiveRegion
+		}
+		return out, nil
+	}
 	query.Set("limit", "100")
 
-	effectiveRegion := orString(region, c.creds.Region)
 	// 用空切片而不是 nil：nil 会被序列化成 JSON null，前端拿到 null
 	// 再去 .forEach 就直接抛异常。列表接口永远返回列表。
 	all := make([]Vcn, 0)
@@ -390,12 +421,22 @@ func (c *Client) ListInternetGateways(ctx context.Context, region, compartmentID
 		query.Set("vcnId", vcnID)
 	}
 
-	var out []InternetGateway
-	_, err := c.Do(ctx, Request{
+	all := make([]InternetGateway, 0)
+	err := listPages(ctx, c, Request{
 		Method: http.MethodGet, Service: ServiceCore, Path: "/internetGateways",
 		Region: region, Query: query,
-	}, &out)
-	return out, err
+	}, 20, func(page []byte) error {
+		var batch []InternetGateway
+		if err := json.Unmarshal(page, &batch); err != nil {
+			return err
+		}
+		all = append(all, batch...)
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return all, nil
 }
 
 // CreateInternetGateway 创建互联网网关。
@@ -423,26 +464,58 @@ func (c *Client) CreateInternetGateway(ctx context.Context, region, compartmentI
 // GetRouteTable 取回路由表。
 func (c *Client) GetRouteTable(ctx context.Context, region, routeTableID string) (*RouteTable, error) {
 	var out RouteTable
-	_, err := c.Do(ctx, Request{
+	resp, err := c.Do(ctx, Request{
 		Method: http.MethodGet, Service: ServiceCore,
 		Path: "/routeTables/" + url.PathEscape(routeTableID), Region: region,
 	}, &out)
 	if err != nil {
 		return nil, err
 	}
+	if resp != nil {
+		out.ETag = resp.ETag
+	}
 	return &out, nil
+}
+
+// UpdateRouteTableRequest 描述一次路由表覆盖更新，IfMatch 非空时附加乐观并发校验头。
+type UpdateRouteTableRequest struct {
+	RouteRules []RouteRule `json:"routeRules"`
+	IfMatch    string      `json:"-"`
 }
 
 // UpdateRouteTable 覆盖写路由规则。OCI 的语义是整体替换，不是增量追加。
 func (c *Client) UpdateRouteTable(ctx context.Context, region, routeTableID string, rules []RouteRule) (*RouteTable, error) {
+	return c.UpdateRouteTableWithMatch(ctx, region, routeTableID, UpdateRouteTableRequest{
+		RouteRules: rules,
+		IfMatch:    ifMatchFromContext(ctx),
+	})
+}
+
+// UpdateRouteTableWithMatch 覆盖写路由规则，并在 req.IfMatch 非空时发送 If-Match 请求头防止并发写互相覆盖。
+func (c *Client) UpdateRouteTableWithMatch(ctx context.Context, region, routeTableID string, req UpdateRouteTableRequest) (*RouteTable, error) {
+	rules := req.RouteRules
+	if rules == nil {
+		rules = []RouteRule{}
+	}
+	var headers map[string]string
+	if etag := strings.TrimSpace(req.IfMatch); etag != "" {
+		headers = map[string]string{"If-Match": etag}
+	}
 	var out RouteTable
-	_, err := c.Do(ctx, Request{
-		Method: http.MethodPut, Service: ServiceCore,
-		Path: "/routeTables/" + url.PathEscape(routeTableID), Region: region,
-		Body: map[string]any{"routeRules": rules},
+	resp, err := c.Do(ctx, Request{
+		Method:          http.MethodPut,
+		Service:         ServiceCore,
+		Path:            "/routeTables/" + url.PathEscape(routeTableID),
+		Region:          region,
+		Headers:         headers,
+		Body:            map[string]any{"routeRules": rules},
+		NoConflictRetry: len(headers) > 0,
 	}, &out)
 	if err != nil {
 		return nil, err
+	}
+	if resp != nil {
+		out.ETag = resp.ETag
 	}
 	return &out, nil
 }
@@ -484,14 +557,24 @@ func (c *Client) ListSecurityLists(ctx context.Context, region, compartmentID, v
 // GetSecurityList 取回单个安全列表。
 func (c *Client) GetSecurityList(ctx context.Context, region, securityListID string) (*SecurityList, error) {
 	var out SecurityList
-	_, err := c.Do(ctx, Request{
+	resp, err := c.Do(ctx, Request{
 		Method: http.MethodGet, Service: ServiceCore,
 		Path: "/securityLists/" + url.PathEscape(securityListID), Region: region,
 	}, &out)
 	if err != nil {
 		return nil, err
 	}
+	if resp != nil {
+		out.ETag = resp.ETag
+	}
 	return &out, nil
+}
+
+// UpdateSecurityListRequest 描述一次安全列表覆盖更新，IfMatch 非空时附加乐观并发校验头。
+type UpdateSecurityListRequest struct {
+	IngressSecurityRules []IngressSecurityRule `json:"ingressSecurityRules"`
+	EgressSecurityRules  []EgressSecurityRule  `json:"egressSecurityRules"`
+	IfMatch              string                `json:"-"`
 }
 
 // UpdateSecurityList 覆盖写安全规则。
@@ -501,26 +584,49 @@ func (c *Client) GetSecurityList(ctx context.Context, region, securityListID str
 func (c *Client) UpdateSecurityList(ctx context.Context, region, securityListID string,
 	ingress []IngressSecurityRule, egress []EgressSecurityRule) (*SecurityList, error) {
 
+	return c.UpdateSecurityListWithMatch(ctx, region, securityListID, UpdateSecurityListRequest{
+		IngressSecurityRules: ingress,
+		EgressSecurityRules:  egress,
+		IfMatch:              ifMatchFromContext(ctx),
+	})
+}
+
+// UpdateSecurityListWithMatch 覆盖写安全规则，并在 req.IfMatch 非空时发送 If-Match 请求头防止并发写互相覆盖。
+func (c *Client) UpdateSecurityListWithMatch(ctx context.Context, region, securityListID string, req UpdateSecurityListRequest) (*SecurityList, error) {
 	// 显式传空切片而非 nil，确保"删光所有规则"能真正生效
 	// （nil 会被 omitempty 吃掉，变成不修改）。
+	ingress := req.IngressSecurityRules
 	if ingress == nil {
 		ingress = []IngressSecurityRule{}
 	}
+	egress := req.EgressSecurityRules
 	if egress == nil {
 		egress = []EgressSecurityRule{}
 	}
 
+	var headers map[string]string
+	if etag := strings.TrimSpace(req.IfMatch); etag != "" {
+		headers = map[string]string{"If-Match": etag}
+	}
+
 	var out SecurityList
-	_, err := c.Do(ctx, Request{
-		Method: http.MethodPut, Service: ServiceCore,
-		Path: "/securityLists/" + url.PathEscape(securityListID), Region: region,
+	resp, err := c.Do(ctx, Request{
+		Method:  http.MethodPut,
+		Service: ServiceCore,
+		Path:    "/securityLists/" + url.PathEscape(securityListID),
+		Region:  region,
+		Headers: headers,
 		Body: map[string]any{
 			"ingressSecurityRules": ingress,
 			"egressSecurityRules":  egress,
 		},
+		NoConflictRetry: len(headers) > 0,
 	}, &out)
 	if err != nil {
 		return nil, err
+	}
+	if resp != nil {
+		out.ETag = resp.ETag
 	}
 	return &out, nil
 }
@@ -559,12 +665,22 @@ func (c *Client) ListPrivateIPs(ctx context.Context, region, vnicID string) ([]P
 	query.Set("vnicId", vnicID)
 	query.Set("limit", "100")
 
-	var out []PrivateIP
-	_, err := c.Do(ctx, Request{
+	all := make([]PrivateIP, 0)
+	err := listPages(ctx, c, Request{
 		Method: http.MethodGet, Service: ServiceCore, Path: "/privateIps",
 		Region: region, Query: query,
-	}, &out)
-	return out, err
+	}, 20, func(page []byte) error {
+		var batch []PrivateIP
+		if err := json.Unmarshal(page, &batch); err != nil {
+			return err
+		}
+		all = append(all, batch...)
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return all, nil
 }
 
 // CreatePrivateIPRequest 是为 VNIC 创建辅助私网 IP 的请求体。
@@ -738,12 +854,22 @@ func (c *Client) ListIpv6s(ctx context.Context, region, vnicID string) ([]Ipv6, 
 	query.Set("vnicId", vnicID)
 	query.Set("limit", "100")
 
-	var out []Ipv6
-	_, err := c.Do(ctx, Request{
+	all := make([]Ipv6, 0)
+	err := listPages(ctx, c, Request{
 		Method: http.MethodGet, Service: ServiceCore, Path: "/ipv6",
 		Region: region, Query: query,
-	}, &out)
-	return out, err
+	}, 20, func(page []byte) error {
+		var batch []Ipv6
+		if err := json.Unmarshal(page, &batch); err != nil {
+			return err
+		}
+		all = append(all, batch...)
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return all, nil
 }
 
 // CreateIpv6 为 VNIC 分配一个 IPv6 地址。

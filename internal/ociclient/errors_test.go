@@ -1,6 +1,7 @@
 package ociclient
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"testing"
@@ -56,7 +57,7 @@ func TestRetryPolicy(t *testing.T) {
 		retryable    bool
 		accountFatal bool
 	}{
-		{ClassOutOfCapacity, true, false},
+		{ClassOutOfCapacity, false, false},
 		{ClassThrottled, true, false},
 		{ClassTransient, true, false},
 		{ClassConflict, true, false},
@@ -141,5 +142,25 @@ func TestAsAPIErrorUnwrapsChain(t *testing.T) {
 	}
 	if got.Code != "TooManyRequests" {
 		t.Errorf("取出的错误码 = %q", got.Code)
+	}
+}
+
+func TestAPIErrorUnwrapAndContextNotRetryable(t *testing.T) {
+	canceledErr := &APIError{
+		Class: ClassUnknown,
+		Code:  "NetworkError",
+		Err:   context.Canceled,
+	}
+	if !errors.Is(canceledErr, context.Canceled) {
+		t.Fatal("APIError.Unwrap 应保留 context.Canceled")
+	}
+	if IsRetryable(canceledErr) {
+		t.Error("context.Canceled 不应重试")
+	}
+	if IsRetryable(context.Canceled) {
+		t.Error("裸 context.Canceled 不应重试")
+	}
+	if IsRetryable(context.DeadlineExceeded) {
+		t.Error("裸 context.DeadlineExceeded 不应重试")
 	}
 }

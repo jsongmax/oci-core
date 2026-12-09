@@ -2,6 +2,7 @@ package ociclient
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/url"
 
@@ -65,18 +66,25 @@ func (c *Client) ListDomains(ctx context.Context, region, compartmentID string) 
 	query.Set("lifecycleState", "ACTIVE")
 	query.Set("limit", "100")
 
-	out := make([]Domain, 0)
-	_, err := c.Do(ctx, Request{
+	all := make([]Domain, 0)
+	err := listPages(ctx, c, Request{
 		Method:  http.MethodGet,
 		Service: ServiceIdentity,
 		Path:    "/domains",
 		Region:  region,
 		Query:   query,
-	}, &out)
+	}, 20, func(page []byte) error {
+		var batch []Domain
+		if err := json.Unmarshal(page, &batch); err != nil {
+			return err
+		}
+		all = append(all, batch...)
+		return nil
+	})
 	if err != nil {
 		return nil, err
 	}
-	return out, nil
+	return all, nil
 }
 
 // PasswordPolicy 是身份域的密码策略。

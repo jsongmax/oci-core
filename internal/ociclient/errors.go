@@ -1,6 +1,7 @@
 package ociclient
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -56,7 +57,7 @@ var classTable = map[Class]classInfo{
 		advice: i18n.M("oci.adv.unknown"),
 	},
 	ClassOutOfCapacity: {
-		name: "OutOfCapacity", retryable: true, minBackoff: 30 * time.Second,
+		name: "OutOfCapacity", retryable: false, minBackoff: 30 * time.Second,
 		advice: i18n.M("oci.adv.capacity"),
 	},
 	ClassThrottled: {
@@ -108,7 +109,11 @@ type APIError struct {
 
 	Method string
 	URL    string
+	// Err 保留底层网络或 context 错误，供 errors.Is 识别取消与超时。
+	Err error
 }
+
+func (e *APIError) Unwrap() error { return e.Err }
 
 func (e *APIError) Error() string {
 	code := e.Code
@@ -212,8 +217,14 @@ func IsRetryable(err error) bool {
 	if err == nil {
 		return false
 	}
+	if errors.Is(err, context.Canceled) {
+		return false
+	}
 	if apiErr, ok := AsAPIError(err); ok {
 		return apiErr.Class.Retryable()
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return false
 	}
 	// 走到这里通常是 DNS / 连接超时 / TLS 握手失败，都属于瞬时故障。
 	return true

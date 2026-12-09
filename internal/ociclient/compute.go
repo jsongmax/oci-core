@@ -590,16 +590,27 @@ func (c *Client) ListConsoleConnections(ctx context.Context, region, compartment
 	}
 	query := url.Values{}
 	query.Set("compartmentId", compartmentID)
+	query.Set("limit", "100")
 	if instanceID != "" {
 		query.Set("instanceId", instanceID)
 	}
 
-	var out []InstanceConsoleConnection
-	_, err := c.Do(ctx, Request{
+	all := make([]InstanceConsoleConnection, 0)
+	err := listPages(ctx, c, Request{
 		Method: http.MethodGet, Service: ServiceCore,
 		Path: "/instanceConsoleConnections", Region: region, Query: query,
-	}, &out)
-	return out, err
+	}, 20, func(page []byte) error {
+		var batch []InstanceConsoleConnection
+		if err := json.Unmarshal(page, &batch); err != nil {
+			return err
+		}
+		all = append(all, batch...)
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return all, nil
 }
 
 // CreateConsoleConnection 为实例建立控制台连接。
