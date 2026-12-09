@@ -111,7 +111,7 @@ export function byteScale(maxBytes: number): { factor: number; unit: string; for
   const units = ['B', 'KB', 'MB', 'GB', 'TB', 'PB']
   let i = 0
   while (i < units.length - 1 && maxBytes >= 1024 ** (i + 1)) i++
-  const unit = units[i]
+  const unit = units[i] ?? 'B'
   return {
     factor: 1024 ** i,
     unit,

@@ -161,9 +161,9 @@ export function useColumns(storageKey: string, defs: ColumnDef[]): ColumnState {
   })
 
   /** 固定列留在定义里的位置（选择/状态/名称在前，操作在后），可调列依次填进其余位置。 */
-  const arranged = computed(() => {
+  const arranged = computed<ColumnDef[]>(() => {
     let idx = 0
-    return defs.map(c => (c.fixed ? c : ordered.value[idx++]))
+    return defs.map(c => (c.fixed ? c : (ordered.value[idx++] ?? c)))
   })
 
   const visible = computed(() =>

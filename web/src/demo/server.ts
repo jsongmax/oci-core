@@ -88,7 +88,7 @@ const accounts: Acct[] = [
     statusMessage: L('NotAuthenticated · API 密钥已被删除或指纹不匹配（演示数据）', 'NotAuthenticated · the API key was deleted or the fingerprint does not match (demo data)')
   })
 ]
-const acctById = (id: string) => accounts.find(a => a.id === id) ?? fail(404, 'not_found', L('账号不存在', 'Account not found'))
+const acctById = (id = '') => accounts.find(a => a.id === id) ?? fail(404, 'not_found', L('账号不存在', 'Account not found'))
 
 /* 权限自检：东京策略齐全，新加坡写成了 use，凤凰城读不到策略；法兰克福凭据失效，从未检查。 */
 const permScenario: Record<string, 'full' | 'use' | 'probe'> = { 'acc-tok': 'full', 'acc-sin': 'use', 'acc-pho': 'probe' }
@@ -105,7 +105,7 @@ for (const a of accounts) if (permScenario[a.id]) runPermCheck(a, ago(3 * HOUR))
 
 interface Net {
   accountId: string; region: string
-  vcn: D.VcnDTO; subnets: D.SubnetDTO[]; securityList: D.SecurityListDTO
+  vcn: D.VcnDTO; subnets: [D.SubnetDTO, ...D.SubnetDTO[]]; securityList: D.SecurityListDTO
   igw: { id: string; name: string; isEnabled: boolean } | null
 }
 const nets: Net[] = []
@@ -153,7 +153,7 @@ const netFor = (accountId: string, region: string) =>
 
 interface Inst {
   dto: D.InstanceDTO
-  vnics: D.VnicInfoDTO[]
+  vnics: [D.VnicInfoDTO, ...D.VnicInfoDTO[]]
   blockVolumes: D.VolumeInfoDTO[]
   bootVpus: number
 }
@@ -185,7 +185,7 @@ function makeInstance(opts: {
     primary.publicIpId = ''
     primary.publicIpType = ''
   }
-  const vnics = [primary]
+  const vnics: [D.VnicInfoDTO, ...D.VnicInfoDTO[]] = [primary]
   if (opts.secondary) {
     vnics.push({
       ...primary, attachmentId: ocid('vnicattachment', opts.region), vnicId: ocid('vnic', opts.region),
@@ -274,7 +274,7 @@ web.vnics[0].secondaryIps = [{
 }]
 syncSecondary(web)
 
-const instById = (id: string) => instances.find(i => i.dto.id === id) ?? fail(404, 'not_found', L('实例不存在或尚未同步', 'Instance not found or not synced yet'))
+const instById = (id = '') => instances.find(i => i.dto.id === id) ?? fail(404, 'not_found', L('实例不存在或尚未同步', 'Instance not found or not synced yet'))
 
 /* ---------- 未挂载的卷、预留 IP、控制台连接（资源页用） ---------- */
 
@@ -313,7 +313,7 @@ function findReservedSlot(publicIpId: string): { inst: Inst; vnic: D.VnicInfoDTO
   return null
 }
 
-function unbindReservedInDemo(publicIpId: string) {
+function unbindReservedInDemo(publicIpId = '') {
   const entry = reservedIps.find(r => r.ip.id === publicIpId)
   if (entry) {
     entry.ip.assigned = false
@@ -354,7 +354,7 @@ const consoles: Console[] = [
 
 /* ---------- 其余 ---------- */
 
-let settings: D.SettingsDTO = { ...staticData().settings }
+let settings: D.SettingsDTO = { confirmForceRestart: true, ...staticData().settings }
 let authed = true
 const USER = 'demo'
 
@@ -465,7 +465,7 @@ function submit(plan: JobPlan): D.JobAcceptedDTO {
     job.status = 'running'; job.startedAt = iso(Date.now())
     push()
     for (let n = 0; n < plan.steps.length; n++) {
-      job.steps.push({ at: iso(Date.now()), text: plan.steps[n] })
+      job.steps.push({ at: iso(Date.now()), text: plan.steps[n] ?? '' })
       job.progress = Math.round(((n + 1) / (plan.steps.length + 1)) * 90)
       push()
       await sleep(per)
@@ -673,7 +673,7 @@ on('DELETE', '/api/accounts/{id}', (p, q) => {
   const a = acctById(p.id)
   if (q.confirm !== a.alias) fail(400, 'confirm_required', L(`删除账号需要在 confirm 参数中回传账号别名 "${a.alias}"`, `Deleting an account requires the alias "${a.alias}" in the confirm parameter`))
   accounts.splice(accounts.indexOf(a), 1)
-  for (let n = instances.length - 1; n >= 0; n--) if (instances[n].dto.accountId === a.id) instances.splice(n, 1)
+  for (let n = instances.length - 1; n >= 0; n--) if (instances[n]?.dto.accountId === a.id) instances.splice(n, 1)
   log('account_delete', a.alias, a.id)
   return { ok: true }
 })
@@ -962,10 +962,11 @@ const ACTION: Record<string, [D.LifecycleState, D.LifecycleState]> = {
 }
 on('POST', '/api/instances/{id}/actions/{action}', p => {
   const i = instById(p.id)
-  const t = ACTION[p.action] ?? fail(400, 'bad_action', L('未知操作', 'Unknown action'))
+  const act = p.action ?? ''
+  const t = ACTION[act] ?? fail(400, 'bad_action', L('未知操作', 'Unknown action'))
   i.dto.lastError = ''
   transition(i, t[0], t[1])
-  log('instance_' + p.action.toLowerCase(), i.dto.displayName, i.dto.accountId)
+  log('instance_' + act.toLowerCase(), i.dto.displayName, i.dto.accountId)
   return structuredClone(i.dto)
 })
 on('PATCH', '/api/instances/{id}', (p, _, b) => {
@@ -1164,8 +1165,8 @@ on('DELETE', '/api/instances/{id}/vnics/{vnicId}/private-ips/{privateIpId}', (p)
   const v = i.vnics.find(x => x.vnicId === p.vnicId) ?? fail(404, 'not_found', L('这张网卡不在该实例上', 'VNIC not found'))
   const list = v.secondaryIps ?? []
   const idx = list.findIndex(x => x.privateIpId === p.privateIpId)
-  if (idx < 0) fail(404, 'private_ip_not_found', L('在这张网卡上未找到指定的私网 IP', 'Private IP not found'))
-  const target = list[idx]
+  const target = idx >= 0 ? list[idx] : undefined
+  if (!target) fail(404, 'private_ip_not_found', L('在这张网卡上未找到指定的私网 IP', 'Private IP not found'))
   const unboundPublicIp = target.publicIp || ''
   const publicIpLifetime = target.publicIpType || ''
   if (target.publicIpId && target.publicIpType === 'RESERVED') unbindReservedInDemo(target.publicIpId)
@@ -1419,9 +1420,10 @@ on('GET', '/api/network/public-ips', (_, q) => ({
 on('POST', '/api/network/reserved-ips', (_, q, b) => {
   const ip = `152.67.${Math.floor(Math.random() * 200 + 10)}.${Math.floor(Math.random() * 200 + 10)}`
   const id = `ip-res-${Date.now()}`
-  const region = q.region || acctById(q.accountId).defaultRegion
+  const accountId = q.accountId ?? ''
+  const region = q.region || acctById(accountId).defaultRegion
   const displayName = b?.displayName || `reserved-${id.slice(-4)}`
-  reservedIps.push({ accountId: q.accountId, ip: { id, ipAddress: ip, region, lifetime: 'RESERVED', lifecycleState: 'AVAILABLE', displayName, assigned: false } })
+  reservedIps.push({ accountId, ip: { id, ipAddress: ip, region, lifetime: 'RESERVED', lifecycleState: 'AVAILABLE', displayName, assigned: false } })
   return { id, displayName, ipAddress: ip, lifetime: 'RESERVED', scope: 'REGION', privateIpId: '', lifecycleState: 'AVAILABLE' }
 })
 on('POST', '/api/network/reserved-ips/{id}/unbind', (p) => {
@@ -1429,7 +1431,8 @@ on('POST', '/api/network/reserved-ips/{id}/unbind', (p) => {
   return { id: entry.ip.id, displayName: entry.ip.displayName, ipAddress: entry.ip.ipAddress, lifetime: 'RESERVED', scope: 'REGION', privateIpId: '', lifecycleState: 'AVAILABLE' }
 })
 on('POST', '/api/network/ensure', (_, q) => {
-  const n = netFor(q.accountId, q.region || acctById(q.accountId).defaultRegion)
+  const accountId = q.accountId ?? ''
+  const n = netFor(accountId, q.region || acctById(accountId).defaultRegion)
   return submit({ kind: 'network.ensure', title: L('准备网络 · ', 'Prepare network · ') + n.region, accountId: q.accountId,
     steps: [L('检查 VCN / 子网 / 网关 / 路由', 'Checking VCN / subnet / gateway / routes')], ms: 2500,
     run: () => ({ summary: L('网络已就绪', 'Network ready'), result: { vcnId: n.vcn.id, vcnName: n.vcn.displayName, subnetId: n.subnets[0].id,
@@ -1483,7 +1486,10 @@ on('POST', '/api/jobs/{id}/cancel', () => fail(409, 'job_running', L('任务已�
 on('DELETE', '/api/jobs/{id}', p => { const n = jobs.findIndex(j => j.id === p.id); if (n >= 0) jobs.splice(n, 1); return { ok: true } })
 on('POST', '/api/jobs/clear', () => {
   const before = jobs.length
-  for (let n = jobs.length - 1; n >= 0; n--) if (jobs[n].status !== 'queued' && jobs[n].status !== 'running') jobs.splice(n, 1)
+  for (let n = jobs.length - 1; n >= 0; n--) {
+    const j = jobs[n]
+    if (j && j.status !== 'queued' && j.status !== 'running') jobs.splice(n, 1)
+  }
   return { deleted: before - jobs.length }
 })
 
@@ -1515,7 +1521,8 @@ on('POST', '/api/hunt/{id}/{action}', p => {
 })
 on('DELETE', '/api/hunt/{id}', p => {
   const n = huntTasks.findIndex(x => x.id === p.id)
-  if (n >= 0) { log('hunt_delete', huntTasks[n].name, huntTasks[n].accountId); huntTasks.splice(n, 1) }
+  const removed = n >= 0 ? huntTasks[n] : undefined
+  if (removed) { log('hunt_delete', removed.name, removed.accountId); huntTasks.splice(n, 1) }
   return { ok: true, notice: L('已删除', 'Deleted') }
 })
 
@@ -1563,7 +1570,10 @@ on('GET', '/api/notifications/events', () => ({ events: staticData().notifyEvent
 const maskSecrets = (kind: string, config: Record<string, string>) => {
   const k = staticData().channelKinds.find(x => x.kind === kind)
   const out = { ...config }
-  for (const f of k?.fields ?? []) if (f.secret && out[f.key]) out[f.key] = out[f.key].slice(0, 4) + '••••••••' + out[f.key].slice(-4)
+  for (const f of k?.fields ?? []) {
+    const val = out[f.key]
+    if (f.secret && val) out[f.key] = val.slice(0, 4) + '••••••••' + val.slice(-4)
+  }
   return out
 }
 on('POST', '/api/notifications/channels', (_, __, b) => {
@@ -1585,7 +1595,8 @@ on('PATCH', '/api/notifications/channels/{id}', (p, _, b) => {
 })
 on('DELETE', '/api/notifications/channels/{id}', p => {
   const n = channels.findIndex(x => x.id === p.id)
-  if (n >= 0) { log('channel_delete', channels[n].name); channels.splice(n, 1) }
+  const removed = n >= 0 ? channels[n] : undefined
+  if (removed) { log('channel_delete', removed.name); channels.splice(n, 1) }
   return { ok: true }
 })
 on('POST', '/api/notifications/channels/{id}/test', () => ({ ok: true }))
@@ -1653,8 +1664,8 @@ on('POST', '/api/proxies/import', (_, __, b) => {
       : { line: n + 1, masked: l.slice(0, 40), error: L('认不出这一行的格式', 'Unrecognized line format') }
   })
   if (!b.dryRun) for (const r of rows) if (!r.error) {
-    const [scheme, rest] = r.masked.split('://')
-    const [host, port] = rest.split(':')
+    const [scheme = 'socks5', rest = ''] = r.masked.split('://')
+    const [host = '', port = '0'] = rest.split(':')
     proxies.push({ id: uid('px-'), label: '', scheme, host, port: Number(port), username: '', hasPassword: false, enabled: true,
       lastStatus: 'unknown', lastLatencyMs: 0, lastError: '', lastRegion: '', lastCheckedAt: '', lastOkAt: '',
       createdAt: iso(Date.now()), updatedAt: iso(Date.now()) })
@@ -1695,7 +1706,7 @@ export async function demoSend<T>(method: string, path: string, query?: Record<s
     const hit = re.exec(path)
     if (!hit) continue
     const params: Record<string, string> = {}
-    keys.forEach((k, n) => { params[k] = decodeURIComponent(hit[n + 1]) })
+    keys.forEach((k, n) => { params[k] = decodeURIComponent(hit[n + 1] ?? '') })
     await sleep(method === 'GET' ? rand(180, 520) : rand(250, 600))
     if (!authed && !['/api/status', '/api/auth/login'].includes(path)) {
       window.dispatchEvent(new CustomEvent(AUTH_REQUIRED_EVENT, { detail: { code: 'unauthenticated' } }))

@@ -20,8 +20,20 @@ const CSRF_VALUE = '1'
  */
 const LANG_HEADER = 'Accept-Language'
 
-/** 401 时广播的事件名。 */
+/** 401 会话未认证时广播的事件名。 */
 export const AUTH_REQUIRED_EVENT = 'oci:auth-required'
+
+/**
+ * 代表当前会话本身未登录、已过期或尚未完成登录态二步验证的 401 错误码。
+ * 业务内凭据复核失败（如修改口令、关闭 2FA 时输错口令或验证码返回的
+ * invalid_credentials / invalid_code / code_reused）会话本身依然有效，
+ * 不能广播会话失效事件把已登录用户踢回登录页。
+ */
+const SESSION_AUTH_CODES = new Set(['unauthenticated', 'session_expired', 'totp_required'])
+
+export function isSessionAuthCode(code?: string): boolean {
+  return SESSION_AUTH_CODES.has(code || 'unauthenticated')
+}
 
 /** 危险操作附带验证码的请求头，与后端 dangerCodeHeader 一致。 */
 const DANGER_CODE_HEADER = 'X-OCI-TOTP-Code'
@@ -91,6 +103,7 @@ interface RequestOptions {
   /** 查询参数。undefined / null / '' 的项会被丢弃。 */
   query?: Record<string, string | number | boolean | undefined | null>
   body?: unknown
+  headers?: Record<string, string>
   signal?: AbortSignal
 }
 
@@ -132,7 +145,11 @@ async function send<T>(method: Method, path: string, opts: RequestOptions, dange
     return demoSend<T>(method, path, opts.query, opts.body)
   }
 
-  const headers: Record<string, string> = { Accept: 'application/json', [LANG_HEADER]: locale.value }
+  const headers: Record<string, string> = {
+    Accept: 'application/json',
+    [LANG_HEADER]: locale.value,
+    ...opts.headers
+  }
   if (dangerCode) headers[DANGER_CODE_HEADER] = dangerCode
 
   // 读操作不需要 CSRF 头，带上也无害，但保持与后端约定一致更清楚。
@@ -171,10 +188,13 @@ async function send<T>(method: Method, path: string, opts: RequestOptions, dange
   if (!response.ok) {
     const body = (payload ?? {}) as ApiErrorBody
     if (response.status === 401) {
-      // 广播而不是直接跳转：路由不该被 HTTP 层硬编码。
-      window.dispatchEvent(new CustomEvent(AUTH_REQUIRED_EVENT, {
-        detail: { code: body.code ?? 'unauthenticated' }
-      }))
+      const authCode = body.code ?? 'unauthenticated'
+      if (isSessionAuthCode(authCode)) {
+        // 广播而不是直接跳转：路由不该被 HTTP 层硬编码。
+        window.dispatchEvent(new CustomEvent(AUTH_REQUIRED_EVENT, {
+          detail: { code: authCode }
+        }))
+      }
     }
     throw new ApiError(response.status, body)
   }

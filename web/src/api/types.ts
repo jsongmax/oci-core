@@ -7,12 +7,21 @@
  */
 
 export type LifecycleState =
-  | 'RUNNING' | 'STOPPED' | 'PROVISIONING' | 'STARTING' | 'STOPPING' | 'TERMINATING' | 'TERMINATED'
+  | 'RUNNING'
+  | 'STOPPED'
+  | 'PROVISIONING'
+  | 'STARTING'
+  | 'STOPPING'
+  | 'TERMINATING'
+  | 'TERMINATED'
+  | 'CREATING_IMAGE'
+  | 'MOVING'
 
 export type AccountStatusDTO = 'unchecked' | 'ok' | 'error'
 
 export interface StatusDTO {
   setupRequired: boolean
+  setupTokenRequired?: boolean
   authenticated: boolean
   totpRequired: boolean
   totpEnabled: boolean
@@ -296,6 +305,19 @@ export interface BootVolumeDTO {
   timeCreated: string
 }
 
+export interface VolumeDTO {
+  id: string
+  compartmentId: string
+  displayName: string
+  availabilityDomain: string
+  sizeInGBs: number
+  vpusPerGB: number
+  lifecycleState: string
+  timeCreated: string
+  imageId?: string
+  isHydrated?: boolean
+}
+
 export interface InstanceDetailDTO {
   instance: InstanceDTO
   vnics: VnicInfoDTO[] | null
@@ -378,6 +400,7 @@ export interface SettingsDTO {
   allowTerminate: boolean
   allowBulkActions: boolean
   requireTotpForDanger: boolean
+  confirmForceRestart?: boolean
   syncIntervalMinutes: number
   /** 自动重跑凭据校验的间隔，0 为关闭 */
   checkIntervalHours: number
@@ -670,6 +693,7 @@ export interface ConsoleConnectionDTO {
   serialConsoleCommand: string
   vncConsoleCommand: string
   notice: string
+  replaced?: boolean
   /** 两层 ssh 都要指定私钥，Oracle 给的命令串里没有 -i */
   keyHint?: string
 }
@@ -872,7 +896,7 @@ export interface BillingEgressDTO {
   freeGb: number
   /** Oracle 原始返回的单位 */
   unit: string
-  series: { date: string; gb: number }[]
+  series: { date: string; gb: number }[] | null
   amount: number
   currency: string
   error?: string
@@ -1069,9 +1093,9 @@ export interface CloudAuditEventDetailDTO {
   cloudEventsVersion?: string
   eventTypeVersion?: string
   contentType?: string
-  requestParameters?: Record<string, unknown>
-  requestHeaders?: Record<string, unknown>
-  responseHeaders?: Record<string, unknown>
+  requestParameters?: Record<string, string[] | unknown>
+  requestHeaders?: Record<string, string[] | unknown>
+  responseHeaders?: Record<string, string[] | unknown>
   responsePayload?: unknown
   stateChange?: { previous?: unknown; current?: unknown }
   additionalDetails?: Record<string, unknown>

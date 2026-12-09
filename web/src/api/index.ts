@@ -10,8 +10,14 @@ export type * from './types'
 export const auth = {
   status: () => http.get<D.StatusDTO>('/api/status'),
 
-  setup: (username: string, password: string) =>
-    http.post<{ username: string; nextStep: string }>('/api/setup', { username, password }),
+  setup: (username: string, password: string, setupToken?: string) => {
+    const token = setupToken?.trim()
+    return http.post<{ username: string; nextStep: string }>(
+      '/api/setup',
+      token ? { username, password, setupToken: token } : { username, password },
+      token ? { headers: { 'X-Setup-Token': token } } : undefined
+    )
+  },
 
   login: (username: string, password: string) =>
     http.post<D.LoginResultDTO>('/api/auth/login', { username, password }),
@@ -379,15 +385,19 @@ export const launch = {
 /* ---------- 网络 ---------- */
 
 export const network = {
-  vcns: (accountId: string, region?: string) =>
-    http.get<{ vcns: D.VcnDTO[] }>('/api/network/vcns', { query: { accountId, region } }),
+  vcns: (accountId: string, region?: string, opts?: { signal?: AbortSignal }) =>
+    http.get<{ vcns: D.VcnDTO[] }>('/api/network/vcns', { query: { accountId, region }, signal: opts?.signal }),
 
-  subnets: (accountId: string, region?: string, vcnId?: string) =>
-    http.get<{ subnets: D.SubnetDTO[] }>('/api/network/subnets', { query: { accountId, region, vcnId } }),
+  subnets: (accountId: string, region?: string, vcnId?: string, opts?: { signal?: AbortSignal }) =>
+    http.get<{ subnets: D.SubnetDTO[] }>('/api/network/subnets', {
+      query: { accountId, region, vcnId },
+      signal: opts?.signal
+    }),
 
-  securityLists: (accountId: string, region?: string, vcnId?: string) =>
+  securityLists: (accountId: string, region?: string, vcnId?: string, opts?: { signal?: AbortSignal }) =>
     http.get<{ securityLists: D.SecurityListDTO[] }>('/api/network/security-lists', {
-      query: { accountId, region, vcnId }
+      query: { accountId, region, vcnId },
+      signal: opts?.signal
     }),
 
   /**
@@ -396,16 +406,18 @@ export const network = {
    */
   updateSecurityList: (
     id: string, accountId: string, region: string,
-    ingress: D.IngressRuleDTO[], egress: D.EgressRuleDTO[]
+    ingress: D.IngressRuleDTO[], egress: D.EgressRuleDTO[],
+    confirm = false
   ) => http.put<D.SecurityListDTO>(`/api/network/security-lists/${id}`, { ingress, egress }, {
-    query: { accountId, region }
+    query: { accountId, region, confirm: confirm ? 'true' : undefined }
   }),
 
   ruleTemplates: () => http.get<{ templates: D.RuleTemplateDTO[] }>('/api/network/rule-templates'),
 
-  publicIps: (accountId: string, region?: string, scope?: string) =>
+  publicIps: (accountId: string, region?: string, scope?: string, opts?: { signal?: AbortSignal }) =>
     http.get<{ publicIps: D.PublicIpDTO[] }>('/api/network/public-ips', {
-      query: { accountId, region, scope }
+      query: { accountId, region, scope },
+      signal: opts?.signal
     }),
 
   createReservedIp: (accountId: string, region: string, displayName?: string) =>
@@ -427,9 +439,10 @@ export const network = {
 /* ---------- 存储 ---------- */
 
 export const storage = {
-  bootVolumes: (accountId: string, region?: string, availabilityDomain?: string) =>
+  bootVolumes: (accountId: string, region?: string, availabilityDomain?: string, opts?: { signal?: AbortSignal }) =>
     http.get<{ bootVolumes: D.BootVolumeDTO[] }>('/api/storage/boot-volumes', {
-      query: { accountId, region, availabilityDomain }
+      query: { accountId, region, availabilityDomain },
+      signal: opts?.signal
     }),
 
   updateBootVolume: (
@@ -439,8 +452,11 @@ export const storage = {
     `/api/storage/boot-volumes/${id}`, patch, { query: { accountId, region } }
   ),
 
-  volumes: (accountId: string, region?: string) =>
-    http.get<{ volumes: D.BootVolumeDTO[] }>('/api/storage/volumes', { query: { accountId, region } }),
+  volumes: (accountId: string, region?: string, opts?: { signal?: AbortSignal }) =>
+    http.get<{ volumes: D.VolumeDTO[] }>('/api/storage/volumes', {
+      query: { accountId, region },
+      signal: opts?.signal
+    }),
 
   updateVolume: (
     id: string, accountId: string, region: string,

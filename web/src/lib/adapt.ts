@@ -199,6 +199,7 @@ export function toAccount(dto: AccountDTO, quota?: AccountQuotaDTO): Account {
     alias: dto.alias,
     code: dto.code,
     colorIndex: (dto.colorIndex || 1) as AccountColorIndex,
+    tenancyOcid: dto.tenancyOcid,
     tenancyTail: ocidTail(dto.tenancyOcid),
     regions: dto.subscribedRegions?.length ? dto.subscribedRegions : [dto.defaultRegion].filter(Boolean),
     status: accountStatus(dto),
@@ -315,6 +316,11 @@ export function baselineOptions(supported: string[] | null | undefined) {
   return opts
 }
 
+function splitCsv(raw: string | undefined): string[] {
+  if (!raw) return []
+  return raw.split(',').map(s => s.trim()).filter(Boolean)
+}
+
 export function toInstance(dto: InstanceDTO): Instance {
   return {
     id: dto.id,
@@ -332,9 +338,9 @@ export function toInstance(dto: InstanceDTO): Instance {
     baseline: dto.baselineOcpuUtilization === 'BASELINE_1_1' ? '' : (dto.baselineOcpuUtilization ?? ''),
     publicIp: dto.publicIp || '—',
     privateIp: dto.privateIp || '—',
-    ipv6: dto.ipv6 ? dto.ipv6.split(',') : [],
-    secondaryIpv4: dto.secondaryIpv4 ? dto.secondaryIpv4.split(',') : [],
-    secondaryIpv6: dto.secondaryIpv6 ? dto.secondaryIpv6.split(',') : [],
+    ipv6: splitCsv(dto.ipv6),
+    secondaryIpv4: splitCsv(dto.secondaryIpv4),
+    secondaryIpv6: splitCsv(dto.secondaryIpv6),
     sshUser: sshUserFor(dto.imageOs),
     osFamily: osFamilyOf(dto.imageOs),
     bootGb: dto.bootVolumeGb,

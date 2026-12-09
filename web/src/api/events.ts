@@ -1,4 +1,6 @@
 import { locale } from '@/i18n'
+import { AUTH_REQUIRED_EVENT } from './http'
+import type { StatusDTO } from './types'
 
 /**
  * SSE 实时事件流。
@@ -58,26 +60,87 @@ export function connectEvents(handlers: EventHandlers): () => void {
   let source: EventSource | null = null
   let opened = false
   let closed = false
+  let retryAttempt = 0
+  let retryTimer = 0
+  let probing = false
+
+  const clearRetry = () => {
+    if (retryTimer) {
+      window.clearTimeout(retryTimer)
+      retryTimer = 0
+    }
+  }
+
+  const scheduleReconnect = () => {
+    if (closed || retryTimer) return
+    const base = Math.min(30_000, 1_000 * (2 ** Math.min(retryAttempt, 5)))
+    const jittered = Math.round(base * (0.85 + Math.random() * 0.3))
+    retryAttempt++
+    retryTimer = window.setTimeout(() => {
+      retryTimer = 0
+      if (!closed) open()
+    }, jittered)
+  }
+
+  const probeSessionOrReconnect = async () => {
+    if (closed || probing) return
+    probing = true
+    try {
+      const resp = await fetch('/api/status', {
+        method: 'GET',
+        headers: { Accept: 'application/json' },
+        credentials: 'same-origin'
+      })
+      if (closed) return
+      if (resp.ok) {
+        const status = (await resp.json().catch(() => null)) as StatusDTO | null
+        if (status && !status.authenticated) {
+          window.dispatchEvent(new CustomEvent(AUTH_REQUIRED_EVENT, {
+            detail: { code: status.totpRequired ? 'totp_required' : 'unauthenticated' }
+          }))
+          return
+        }
+      }
+    } catch {
+      // 网络中断或后端正在重启（502/503）：交给指数退避重连继续尝试。
+    } finally {
+      probing = false
+    }
+    scheduleReconnect()
+  }
 
   const open = () => {
     if (closed) return
+    clearRetry()
+    source?.close()
     // EventSource 不能带自定义请求头，语言放在查询参数里。推送里的任务步骤、
     // 错误信息由后端按这个语言写；切换语言时 store 会断开重连。
-    source = new EventSource(`/api/events?lang=${encodeURIComponent(locale.value)}`, { withCredentials: true })
+    const es = new EventSource(`/api/events?lang=${encodeURIComponent(locale.value)}`, { withCredentials: true })
+    source = es
 
-    source.onopen = () => {
+    es.onopen = () => {
+      if (closed || source !== es) return
+      retryAttempt = 0
       const reconnected = opened
       opened = true
       handlers.onOpen?.(reconnected)
     }
 
-    source.onerror = () => {
-      // EventSource 会自己重连，这里只用于通知 UI 显示"连接中断"。
+    es.onerror = () => {
+      if (closed || source !== es) return
       handlers.onError?.()
+      // 规范规定非 200 响应（如网关 502/503 或会话失效 401）会直接把 readyState
+      // 置为 CLOSED 并永久放弃重连；此时必须主动核实会话并按退避重新建连。
+      if (es.readyState === EventSource.CLOSED) {
+        es.close()
+        source = null
+        void probeSessionOrReconnect()
+      }
     }
 
     for (const type of ALL_TYPES) {
-      source.addEventListener(type, (raw) => {
+      es.addEventListener(type, (raw) => {
+        if (closed || source !== es) return
         try {
           const event = JSON.parse((raw as MessageEvent).data) as ServerEvent
           handlers.onEvent?.(event)
@@ -93,6 +156,7 @@ export function connectEvents(handlers: EventHandlers): () => void {
 
   return () => {
     closed = true
+    clearRetry()
     source?.close()
     source = null
   }

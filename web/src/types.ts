@@ -2,7 +2,15 @@ import type { MaskKind } from '@/lib/mask'
 import type { PermSummaryDTO } from '@/api/types'
 
 export type LifecycleState =
-  | 'RUNNING' | 'STOPPED' | 'PROVISIONING' | 'STARTING' | 'STOPPING' | 'TERMINATING' | 'TERMINATED'
+  | 'RUNNING'
+  | 'STOPPED'
+  | 'PROVISIONING'
+  | 'STARTING'
+  | 'STOPPING'
+  | 'TERMINATING'
+  | 'TERMINATED'
+  | 'CREATING_IMAGE'
+  | 'MOVING'
 
 export type AccountStatus = 'ok' | 'checking' | 'error' | 'disabled'
 
@@ -31,6 +39,7 @@ export interface Account {
   /** 三字母短代号，全局唯一，与身份色同时出现 */
   code: string
   colorIndex: AccountColorIndex
+  tenancyOcid: string
   tenancyTail: string
   regions: string[]
   status: AccountStatus
@@ -113,6 +122,8 @@ export interface ToastPayload {
   title: string
   body?: string
   command?: string
+  /** 隐私模式下用于屏幕展示的打码命令；复制时仍复制 command 原文 */
+  commandDisplay?: string
   /** 附带一个跳转链接，如「查看任务」 */
   link?: { label: string; to: string }
 }

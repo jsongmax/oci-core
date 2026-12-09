@@ -70,7 +70,7 @@ function family(type: string): string {
 function statementFor(grants: Record<string, string>, type: string, verb: string): string | undefined {
   for (const fam of [family(type), type, 'all-resources']) {
     const v = grants[fam]
-    if (v && VERB[v] >= VERB[verb]) return `Allow group 'OCI Core' to ${v} ${fam} in tenancy`
+    if (v && (VERB[v] ?? 0) >= (VERB[verb] ?? 0)) return `Allow group 'OCI Core' to ${v} ${fam} in tenancy`
   }
   return undefined
 }
@@ -99,7 +99,8 @@ export function demoPermReport(scenario: Scenario, L: L, checkedAt: string): D.P
       const st = statementFor(GRANTS[scenario], type, verb)
       if (st) return { perm, type, verb, status: 'ok', source: 'policy', via: st }
       const fam = family(type)
-      if (!missing[fam] || VERB[missing[fam]] < VERB[verb]) missing[fam] = verb
+      const cur = missing[fam]
+      if (!cur || (VERB[cur] ?? 0) < (VERB[verb] ?? 0)) missing[fam] = verb
       return { perm, type, verb, status: 'missing', source: 'policy',
         reason: L('没有任何适用于该用户的策略语句授予此权限。', 'No policy statement that applies to this user grants this permission.') }
     })

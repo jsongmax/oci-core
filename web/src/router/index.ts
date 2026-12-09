@@ -35,14 +35,25 @@ const router = createRouter({
  * 而不是先闪一下登录页再跳回来。
  */
 let probed = false
+let lastProbeAt = 0
+
+/** 重置会话探测标记，使下次路由守卫重新向后端核实 cookie 会话状态。 */
+export function resetAuthProbe(): void {
+  probed = false
+  lastProbeAt = 0
+}
 
 router.beforeEach(async (to) => {
   const store = useStore()
+  const shouldReprobeLogin =
+    to.name === 'login' && !store.state.authed && Date.now() - lastProbeAt > 1000
 
-  if (!probed) {
+  if (!probed || shouldReprobeLogin) {
+    const wasAuthed = store.state.authed === true
     probed = true
+    lastProbeAt = Date.now()
     await store.loadStatus()
-    if (store.state.authed) {
+    if (store.state.authed && !wasAuthed) {
       // 不 await：让页面先渲染出骨架屏，数据到了再填。
       void store.loadAll()
       store.startLiveUpdates()
