@@ -60,26 +60,51 @@ type Deps struct {
 	Conns *ociconn.Factory
 }
 
+type detailCall struct {
+	done           chan struct{}
+	res            Detail
+	leaderCanceled bool
+}
+
 // Service 提供账单查询，带进程内缓存。
 type Service struct {
 	st    *store.Store
 	conns *ociconn.Factory
 
-	mu      sync.Mutex
-	sums    map[string]*AccountSummary
-	details map[string]*Detail
-	egress  map[string]*EgressReport
+	mu             sync.Mutex
+	sums           map[string]*AccountSummary
+	details        map[string]*Detail
+	detailInflight map[string]*detailCall
+	egress         map[string]*EgressReport
 }
 
 // New 构造服务。
 func New(d Deps) *Service {
 	return &Service{
-		st:      d.Store,
-		conns:   d.Conns,
-		sums:    make(map[string]*AccountSummary),
-		details: make(map[string]*Detail),
-		egress:  make(map[string]*EgressReport),
+		st:             d.Store,
+		conns:          d.Conns,
+		sums:           make(map[string]*AccountSummary),
+		details:        make(map[string]*Detail),
+		detailInflight: make(map[string]*detailCall),
+		egress:         make(map[string]*EgressReport),
 	}
+}
+
+// Invalidate 清除指定账号在内存中的账单概况、明细与出站流量缓存。
+func (s *Service) Invalidate(accountID string) {
+	if accountID == "" {
+		return
+	}
+	prefix := accountID + "|"
+	s.mu.Lock()
+	delete(s.sums, accountID)
+	delete(s.egress, accountID)
+	for k := range s.details {
+		if strings.HasPrefix(k, prefix) {
+			delete(s.details, k)
+		}
+	}
+	s.mu.Unlock()
 }
 
 // AccountSummary 是一个账号的账单概况：本月与上月各花了多少。
@@ -154,9 +179,20 @@ func (s *Service) Summaries(ctx context.Context, accounts []store.Account, refre
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-			out[idx] = s.Summary(ctx, &accounts[idx], refresh)
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+				out[idx] = s.Summary(ctx, &accounts[idx], refresh)
+			case <-ctx.Done():
+				status, errText := classify(ctx.Err())
+				out[idx] = AccountSummary{
+					AccountID: accounts[idx].ID,
+					Region:    billingRegion(&accounts[idx]),
+					Status:    status,
+					Error:     errText,
+					FetchedAt: time.Now(),
+				}
+			}
 		}(i)
 	}
 	wg.Wait()
@@ -265,13 +301,45 @@ func (s *Service) DetailFor(ctx context.Context, acc *store.Account, days int, r
 	}
 
 	cacheKey := acc.ID + "|" + strconv.Itoa(days)
+	var leaderCall *detailCall
 	if !refresh {
-		s.mu.Lock()
-		cached, ok := s.details[cacheKey]
-		s.mu.Unlock()
-		if ok && time.Since(cached.FetchedAt) < cacheTTL {
-			return *cached
+		for {
+			if err := ctx.Err(); err != nil {
+				res.Status, res.Error = classify(err)
+				return res
+			}
+			s.mu.Lock()
+			if cached, ok := s.details[cacheKey]; ok && time.Since(cached.FetchedAt) < cacheTTL {
+				s.mu.Unlock()
+				return *cached
+			}
+			if inflight, ok := s.detailInflight[cacheKey]; ok {
+				s.mu.Unlock()
+				select {
+				case <-inflight.done:
+					if inflight.leaderCanceled && ctx.Err() == nil {
+						// 领头请求因自身客户端断开而取消，当前调用方仍存活，继续重试建单飞。
+						continue
+					}
+					return inflight.res
+				case <-ctx.Done():
+					res.Status, res.Error = classify(ctx.Err())
+					return res
+				}
+			}
+			leaderCall = &detailCall{done: make(chan struct{})}
+			s.detailInflight[cacheKey] = leaderCall
+			s.mu.Unlock()
+			break
 		}
+		defer func() {
+			leaderCall.res = res
+			leaderCall.leaderCanceled = ctx.Err() != nil
+			s.mu.Lock()
+			delete(s.detailInflight, cacheKey)
+			s.mu.Unlock()
+			close(leaderCall.done)
+		}()
 	}
 
 	client, err := s.conns.For(ctx, acc)
@@ -281,10 +349,10 @@ func (s *Service) DetailFor(ctx context.Context, acc *store.Account, days int, r
 		return res
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, queryTimeout)
+	qCtx, cancel := context.WithTimeout(ctx, queryTimeout)
 	defer cancel()
 
-	// 三次查询彼此独立，并发发出。
+	// 四次查询彼此独立，并发发出。
 	//
 	// 按服务分组的那次一举两得：既能按天求和得到趋势，又能按服务求和得到构成。
 	// 单独再查一次「不分组的每日总额」是多余的一趟。
@@ -297,7 +365,7 @@ func (s *Service) DetailFor(ctx context.Context, acc *store.Account, days int, r
 	wg.Add(4)
 	go func() {
 		defer wg.Done()
-		costItems, costErr = client.SummarizeUsage(ctx, ociclient.UsageQuery{
+		costItems, costErr = client.SummarizeUsage(qCtx, ociclient.UsageQuery{
 			Start: start, End: end,
 			Granularity: ociclient.GranularityDaily,
 			QueryType:   ociclient.QueryTypeCost,
@@ -307,7 +375,7 @@ func (s *Service) DetailFor(ctx context.Context, acc *store.Account, days int, r
 	}()
 	go func() {
 		defer wg.Done()
-		regionItems, regionErr = client.SummarizeUsage(ctx, ociclient.UsageQuery{
+		regionItems, regionErr = client.SummarizeUsage(qCtx, ociclient.UsageQuery{
 			Start: start, End: end,
 			Granularity: ociclient.GranularityTotal,
 			QueryType:   ociclient.QueryTypeCost,
@@ -317,7 +385,7 @@ func (s *Service) DetailFor(ctx context.Context, acc *store.Account, days int, r
 	}()
 	go func() {
 		defer wg.Done()
-		usageItems, usageErr = client.SummarizeUsage(ctx, ociclient.UsageQuery{
+		usageItems, usageErr = client.SummarizeUsage(qCtx, ociclient.UsageQuery{
 			Start: start, End: end,
 			Granularity: ociclient.GranularityTotal,
 			QueryType:   ociclient.QueryTypeUsage,
@@ -327,7 +395,7 @@ func (s *Service) DetailFor(ctx context.Context, acc *store.Account, days int, r
 	}()
 	go func() {
 		defer wg.Done()
-		skuItems, skuErr = client.SummarizeUsage(ctx, ociclient.UsageQuery{
+		skuItems, skuErr = client.SummarizeUsage(qCtx, ociclient.UsageQuery{
 			Start: start, End: end,
 			Granularity: ociclient.GranularityTotal,
 			QueryType:   ociclient.QueryTypeUsage,
@@ -337,7 +405,7 @@ func (s *Service) DetailFor(ctx context.Context, acc *store.Account, days int, r
 	}()
 	wg.Wait()
 
-	// 费用那次是主查询，它失败才算整体失败；另外两次只是补充维度。
+	// 费用那次是主查询，它失败才算整体失败；另外三次只是补充维度。
 	if costErr != nil {
 		res.Status, res.Error = classify(costErr)
 		return res
@@ -359,9 +427,12 @@ func (s *Service) DetailFor(ctx context.Context, acc *store.Account, days int, r
 		res.Status = StatusFree
 	}
 
-	s.mu.Lock()
-	s.details[cacheKey] = &res
-	s.mu.Unlock()
+	// 仅当全部子查询均成功时才写入 30 分钟缓存，避免局部 429 限流导致缺维度的残缺明细长期污染缓存。
+	if regionErr == nil && usageErr == nil && skuErr == nil {
+		s.mu.Lock()
+		s.details[cacheKey] = &res
+		s.mu.Unlock()
+	}
 	return res
 }
 
@@ -403,42 +474,52 @@ func foldCost(items []ociclient.UsageItem, start, end time.Time) ([]DayPoint, []
 	return series, buckets, total, currency
 }
 
-// foldBuckets 把条目按维度折叠。byQuantity 为真时按用量排序并保留单位。
+// foldBuckets 把条目按维度折叠。byQuantity 为真时按（维度, 单位）复合键聚合，绝不把不同量纲的数值直接相加。
 func foldBuckets(items []ociclient.UsageItem, byQuantity bool) []Bucket {
+	type groupKey struct {
+		label string
+		unit  string
+	}
 	type acc struct {
+		label    string
 		amount   float64
 		quantity float64
 		unit     string
 	}
-	m := make(map[string]*acc)
+	m := make(map[groupKey]*acc)
 
 	for _, it := range items {
-		key := it.Region
-		if byQuantity || key == "" {
-			key = serviceName(it.Service)
+		label := it.Region
+		if byQuantity || label == "" {
+			label = serviceName(it.Service)
 		}
-		if key == "" {
-			key = i18n.M("bill.uncategorized")
+		if label == "" {
+			label = i18n.M("bill.uncategorized")
 		}
-		e := m[key]
+		unit := strings.TrimSpace(it.Unit)
+		gk := groupKey{label: label}
+		if byQuantity {
+			gk.unit = strings.ToUpper(unit)
+		}
+		e := m[gk]
 		if e == nil {
-			e = &acc{}
-			m[key] = e
+			e = &acc{label: label, unit: unit}
+			m[gk] = e
 		}
 		e.amount += it.Amount()
 		e.quantity += it.Quantity()
-		if e.unit == "" {
-			e.unit = it.Unit
+		if e.unit == "" && unit != "" {
+			e.unit = unit
 		}
 	}
 
 	out := make([]Bucket, 0, len(m))
-	for k, v := range m {
+	for _, v := range m {
 		// 用量为零的服务不值得占一行——免费号里这种条目能有几十个。
 		if byQuantity && v.quantity == 0 {
 			continue
 		}
-		out = append(out, Bucket{Key: k, Amount: v.amount, Quantity: v.quantity, Unit: v.unit})
+		out = append(out, Bucket{Key: v.label, Amount: v.amount, Quantity: v.quantity, Unit: v.unit})
 	}
 	sortBuckets(out, byQuantity)
 	return out
@@ -447,13 +528,18 @@ func foldBuckets(items []ociclient.UsageItem, byQuantity bool) []Bucket {
 // foldSKUs 把按计费项分组的用量折成列表，并合计出站流量。
 //
 // 出站流量按名字认：Oracle 把它按区域分成 Outbound Data Transfer Zone 1/2…
-// 等几个计费项，单位一致（都是流量），可以直接相加。
+// 等几个计费项，若单位存在差异统一折算成 GB 再相加。
 func foldSKUs(items []ociclient.UsageItem) ([]Bucket, *Bucket) {
+	type groupKey struct {
+		label string
+		unit  string
+	}
 	type acc struct {
+		label            string
 		amount, quantity float64
 		unit             string
 	}
-	m := make(map[string]*acc)
+	m := make(map[groupKey]*acc)
 	var egress *Bucket
 
 	for _, it := range items {
@@ -464,38 +550,48 @@ func foldSKUs(items []ociclient.UsageItem) ([]Bucket, *Bucket) {
 		if key == "" {
 			key = i18n.M("bill.uncategorized")
 		}
-		e := m[key]
+		unit := strings.TrimSpace(it.Unit)
+		gk := groupKey{label: key, unit: strings.ToUpper(unit)}
+		e := m[gk]
 		if e == nil {
-			e = &acc{}
-			m[key] = e
+			e = &acc{label: key, unit: unit}
+			m[gk] = e
 		}
 		e.amount += it.Amount()
 		e.quantity += it.Quantity()
-		if e.unit == "" {
-			e.unit = it.Unit
+		if e.unit == "" && unit != "" {
+			e.unit = unit
 		}
 
 		if strings.Contains(strings.ToLower(key), "outbound data transfer") {
 			if egress == nil {
-				egress = &Bucket{Key: i18n.M("bill.egress"), Unit: it.Unit}
+				egress = &Bucket{Key: i18n.M("bill.egress"), Unit: unit}
+				egress.Amount += it.Amount()
+				egress.Quantity += it.Quantity()
+			} else if strings.EqualFold(egress.Unit, unit) || unit == "" {
+				egress.Amount += it.Amount()
+				egress.Quantity += it.Quantity()
+			} else {
+				// 不同出站计费项若返回不同流量单位（如 GB 与 MB/TB），统一换算为 GB 再相加。
+				egress.Quantity = toGB(egress.Quantity, egress.Unit) + toGB(it.Quantity(), unit)
+				egress.Unit = "GB"
+				egress.Amount += it.Amount()
 			}
-			egress.Amount += it.Amount()
-			egress.Quantity += it.Quantity()
 		}
 	}
 
 	out := make([]Bucket, 0, len(m))
-	for k, v := range m {
+	for _, v := range m {
 		if v.quantity == 0 && v.amount == 0 {
 			continue
 		}
-		out = append(out, Bucket{Key: k, Amount: v.amount, Quantity: v.quantity, Unit: v.unit})
+		out = append(out, Bucket{Key: v.label, Amount: v.amount, Quantity: v.quantity, Unit: v.unit})
 	}
 	sortBuckets(out, true)
 	return out, egress
 }
 
-// sortBuckets 按金额（或用量）降序，同值时按名字排，保证顺序稳定。
+// sortBuckets 按金额（或用量）降序，同值时按名字和单位排，保证顺序稳定。
 func sortBuckets(b []Bucket, byQuantity bool) {
 	sort.Slice(b, func(i, j int) bool {
 		x, y := b[i].Amount, b[j].Amount
@@ -505,7 +601,10 @@ func sortBuckets(b []Bucket, byQuantity bool) {
 		if x != y {
 			return x > y
 		}
-		return b[i].Key < b[j].Key
+		if b[i].Key != b[j].Key {
+			return b[i].Key < b[j].Key
+		}
+		return b[i].Unit < b[j].Unit
 	})
 }
 

@@ -191,11 +191,11 @@ func probeFuncs(client *ociclient.Client, tenancy, compartment string) map[strin
 			return err
 		},
 		probeVcns: func(ctx context.Context) error {
-			_, err := client.ListVcns(ctx, "", compartment)
+			_, err := client.ListVcnsLimit(ctx, "", compartment, 1)
 			return err
 		},
 		probeVolumes: func(ctx context.Context) error {
-			_, err := client.ListVolumes(ctx, "", compartment)
+			_, err := client.ListVolumesLimit(ctx, "", compartment, 1)
 			return err
 		},
 		probeCapacity: func(ctx context.Context) error {
@@ -212,7 +212,7 @@ func probeFuncs(client *ociclient.Client, tenancy, compartment string) map[strin
 			return err
 		},
 		probeLimits: func(ctx context.Context) error {
-			_, err := client.ListLimitValues(ctx, "", tenancy, "compute", "standard-a1-core-count")
+			_, err := client.ListLimitValuesLimit(ctx, "", tenancy, ociclient.LimitServiceCompute, ociclient.LimitARMCores, 1)
 			return err
 		},
 		probeUsage: func(ctx context.Context) error {

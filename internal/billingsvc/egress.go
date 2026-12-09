@@ -98,7 +98,11 @@ func (s *Service) EgressFor(ctx context.Context, acc *store.Account, refresh boo
 	}
 
 	res.UsedGB, res.Amount, res.Unit, res.Currency, res.Series = foldEgress(items, start, end)
-	res.Status = StatusOK
+	if res.Amount == 0 {
+		res.Status = StatusFree
+	} else {
+		res.Status = StatusOK
+	}
 
 	s.mu.Lock()
 	s.egress[acc.ID] = &res

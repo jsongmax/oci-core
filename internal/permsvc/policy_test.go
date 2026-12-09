@@ -1,7 +1,17 @@
 package permsvc
 
 import (
+	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
 	"testing"
+
+	"ocicore/internal/ociclient"
 )
 
 func TestParseStatement(t *testing.T) {
@@ -247,5 +257,104 @@ func TestEvaluateAuditCapability(t *testing.T) {
 	if missItem.Status != StatusMissing || len(missItem.Fix) != 1 ||
 		missItem.Fix[0] != "Allow group 'OCI Core' to read audit-events in tenancy" {
 		t.Errorf("probeAudit 被拒应给出 read audit-events 修复语句: %+v", missItem)
+	}
+}
+
+func TestEvaluateDenyRespectsCompartmentScopeAndGroupUncertainty(t *testing.T) {
+	// 1. 针对无关子区间（sandbox）的 Deny 绝不应误伤根区间或另一个已知子区间。
+	rootPV := view(t,
+		"Allow group 'OCI Core' to manage virtual-network-family in tenancy",
+		"Deny group 'OCI Core' to manage security-lists in compartment sandbox",
+	)
+	if got := rootPV.evaluate(pSecListUpdate); got.Status != StatusOK {
+		t.Errorf("compartment sandbox 的 Deny 不应覆盖根区间，期望 StatusOK，实际 %+v", got)
+	}
+
+	// 2. 针对同一子区间（dev）的 Deny 必须生效并降级为 StatusUnknown (perm.why.deny)。
+	devPV := view(t,
+		"Allow group 'OCI Core' to manage virtual-network-family in compartment dev",
+		"Deny group 'OCI Core' to manage security-lists in compartment dev",
+	)
+	devPV.compartmentOCID = "ocid1.compartment.oc1..dev"
+	devPV.compartmentName = "dev"
+	if got := devPV.evaluate(pSecListUpdate); got.Status != StatusUnknown || got.ReasonKey != "perm.why.deny" {
+		t.Errorf("命中当前区间的 Deny 应降级为 perm.why.deny，实际 %+v", got)
+	}
+
+	// 3. 当用户组列表不可读（!groupsKnown）时，即使存在 Allow any-user，
+	// 只要存在覆盖该区间的组级 Deny，也不能盲目判定为 StatusOK，必须降级为 perm.why.deny。
+	unknownGroupDeny := view(t,
+		"Allow any-user to manage virtual-network-family in tenancy",
+		"Deny group Restricted to manage security-lists in tenancy",
+	)
+	unknownGroupDeny.groupsKnown = false
+	unknownGroupDeny.groups = nil
+	if got := unknownGroupDeny.evaluate(pSecListUpdate); got.Status != StatusUnknown || got.ReasonKey != "perm.why.deny" {
+		t.Errorf("!groupsKnown 时遇到租户级组 Deny 必须降级为 perm.why.deny，实际 %+v", got)
+	}
+}
+
+type permRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f permRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestProbesSendLimitOneAndUseRegionalARMCoresLimitName(t *testing.T) {
+	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	creds := &ociclient.Credentials{
+		TenancyOCID: "ocid1.tenancy.oc1..aaaatest",
+		UserOCID:    "ocid1.user.oc1..aaaauser",
+		Fingerprint: ociclient.FingerprintOf(&rsaKey.PublicKey),
+		Region:      "ap-tokyo-1",
+		PrivateKey:  rsaKey,
+	}
+
+	var mu sync.Mutex
+	queries := map[string]url.Values{}
+
+	client, err := ociclient.New(creds, ociclient.WithHTTPClient(&http.Client{
+		Transport: permRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+			mu.Lock()
+			queries[r.URL.Path] = r.URL.Query()
+			mu.Unlock()
+
+			h := make(http.Header)
+			h.Set("Content-Type", "application/json")
+			h.Set("opc-next-page", "should-not-follow")
+			body := `[]`
+			if strings.Contains(r.URL.Path, "summarizeUsages") {
+				body = `{"items":[]}`
+			} else if strings.Contains(r.URL.Path, "computeCapacityReports") {
+				body = `{"shapeAvailabilities":[]}`
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     h,
+				Body:       io.NopCloser(strings.NewReader(body)),
+			}, nil
+		}),
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_ = Check(context.Background(), client, "")
+
+	mu.Lock()
+	defer mu.Unlock()
+
+	for _, path := range []string{"/20160918/vcns", "/20160918/volumes", "/20190729/limitValues"} {
+		q, ok := queries[path]
+		if !ok {
+			t.Fatalf("未观察到探测请求 %s，实际路径: %v", path, queries)
+		}
+		if got := q.Get("limit"); got != "1" {
+			t.Errorf("探测 %s 应携带 limit=1，实际 %q", path, got)
+		}
+	}
+	if gotName := queries["/20190729/limitValues"].Get("name"); gotName != ociclient.LimitARMCores {
+		t.Errorf("probeLimits name = %q，期望 ociclient.LimitARMCores (%q)", gotName, ociclient.LimitARMCores)
 	}
 }

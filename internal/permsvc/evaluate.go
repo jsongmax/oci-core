@@ -116,12 +116,14 @@ func (pv *policyView) evaluate(n Need) policyVerdict {
 	for i := range pv.statements {
 		st := &pv.statements[i]
 		if st.Deny {
-			// 否决语句只要涉及这个资源类型就视为可能生效：动词在否决语义下的范围
-			// 文档没有给出逐项权限表，这里宁可降级为"无法判断"。
+			// 否决语句只要涉及这个资源类型，且主体与目标区间覆盖（或因缺组/区间树不完整而无法排除覆盖），
+			// 就视为可能生效并降级为"无法判断"；若明确作用于其他组或无关子区间则忽略。
 			if !(st.grants(n) || (st.ResourceType != "" && covers(st.ResourceType, n.Type))) {
 				continue
 			}
-			if m, _ := pv.subjectMatches(st); m {
+			subj, subjSure := pv.subjectMatches(st)
+			loc, locSure := pv.locationApplies(st, n.TenancyOnly)
+			if (subj || !subjSure) && (loc || !locSure) {
 				denied = st
 			}
 			continue
