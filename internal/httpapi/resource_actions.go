@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"ocicore/internal/i18n"
-	"ocicore/internal/jobsvc"
 	"ocicore/internal/notify"
 	"ocicore/internal/ociclient"
 	"ocicore/internal/store"
@@ -257,74 +256,4 @@ func (s *Server) handleDeleteConsoleConnection(w http.ResponseWriter, r *http.Re
 	})
 	s.resources.invalidate(acc.ID)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
-}
-
-// handleRemoveIPv6 删除实例网卡上的一个 IPv6 地址。主网卡、附属网卡都可以。
-//
-// 查询参数：address、confirm=true。删除后这个地址可能被分给别的实例，
-// 走 danger 与开启 IPv6 对称。
-func (s *Server) handleRemoveIPv6(w http.ResponseWriter, r *http.Request) {
-	inst, err := s.st.GetInstance(r.Context(), r.PathValue("id"))
-	if err != nil {
-		writeStoreError(w, err)
-		return
-	}
-	address := strings.TrimSpace(r.URL.Query().Get("address"))
-	if address == "" {
-		writeError(w, http.StatusBadRequest, "missing_address", i18n.M("api.missing_address"))
-		return
-	}
-	if r.URL.Query().Get("confirm") != "true" {
-		writeError(w, http.StatusBadRequest, "confirm_required",
-			i18n.M("api.v6_remove_confirm"))
-		return
-	}
-	client, acc, err := s.conns.ForID(r.Context(), inst.AccountID)
-	if err != nil {
-		writeError(w, http.StatusBadGateway, "credentials", err.Error())
-		return
-	}
-	who := s.actorOf(r)
-
-	s.submitJob(w, jobsvc.Spec{
-		Kind: jobRemoveIPv6, Title: i18n.M("api.remove_v6_title", inst.DisplayName),
-		AccountID: inst.AccountID, InstanceID: inst.ID, Timeout: 2 * time.Minute,
-	}, func(ctx context.Context, p *jobsvc.Progress) (jobsvc.Outcome, error) {
-		p.Step(i18n.M("api.step.find_v6", address))
-		atts, err := client.ListVnicAttachments(ctx, inst.Region, acc.CompartmentOCID, inst.ID)
-		if err != nil {
-			return jobsvc.Outcome{}, err
-		}
-		var target *ociclient.Ipv6
-		for _, a := range atts {
-			if a.LifecycleState != "ATTACHED" {
-				continue
-			}
-			v6s, err := client.ListIpv6s(ctx, inst.Region, a.VnicID)
-			if err != nil {
-				return jobsvc.Outcome{}, err
-			}
-			for i := range v6s {
-				if strings.EqualFold(v6s[i].IPAddress, address) {
-					target = &v6s[i]
-				}
-			}
-		}
-		if target == nil {
-			return jobsvc.Outcome{}, i18n.Err("api.v6_not_found", address)
-		}
-
-		p.Step(i18n.M("api.step.delete_v6"))
-		if err := client.DeleteIpv6(ctx, inst.Region, target.ID); err != nil {
-			return jobsvc.Outcome{}, err
-		}
-		p.Step(i18n.M("api.step.refresh_net"))
-		_ = s.instances.RefreshNetwork(ctx, inst.ID)
-
-		s.audit(who, store.AuditEntry{
-			Action: "instance_remove_ipv6", AccountID: inst.AccountID,
-			Target: inst.DisplayName, Detail: address,
-		})
-		return jobsvc.Outcome{Summary: i18n.M("api.v6_removed", address)}, nil
-	})
 }
