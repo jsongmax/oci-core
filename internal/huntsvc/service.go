@@ -78,24 +78,29 @@ type Service struct {
 	onLaunch func(context.Context, *store.HuntTask, *ociclient.Instance, string, string, string)
 	onEvent  func(context.Context, string, string, string)
 
-	// inflight 防止同一个任务被两轮 tick 同时执行。
-	// 一次尝试可能耗时数十秒（自动建网），而 tick 是 10 秒。
+	// inflight 防止同一个任务被两轮 tick 同时执行，并持有单轮尝试的取消函数，
+	// 以便在暂停、删除任务或进程关停时立即中止在途请求。
 	mu       sync.Mutex
-	inflight map[string]bool
+	inflight map[string]context.CancelFunc
 	// ipv6Ready 记录已经为哪个任务开通过哪个子网的 IPv6（任务 ID → 子网 ID）。
 	// 开通只需成功一次，守候却每分钟一轮，不必每轮都去读路由表和安全列表。
 	// 只存在内存里：重启后多查一遍，结果一样。
 	ipv6Ready map[string]string
+	// unsupportedADs 记录某任务在哪些可用域已被容量报告确认为 HARDWARE_NOT_SUPPORTED（任务 ID → AD 集合），
+	// 后续轮询自动跳过这些永远不可能有该规格硬件的可用域；当全部候选 AD 均不支持时立即失败停止。
+	unsupportedADs map[string]map[string]bool
+	wg             sync.WaitGroup
 }
 
 func New(d Deps) *Service {
 	return &Service{
-		st:        d.Store,
-		conns:     d.Conns,
-		onLaunch:  d.OnLaunch,
-		onEvent:   d.OnEvent,
-		inflight:  make(map[string]bool),
-		ipv6Ready: make(map[string]string),
+		st:             d.Store,
+		conns:          d.Conns,
+		onLaunch:       d.OnLaunch,
+		onEvent:        d.OnEvent,
+		inflight:       make(map[string]context.CancelFunc),
+		ipv6Ready:      make(map[string]string),
+		unsupportedADs: make(map[string]map[string]bool),
 	}
 }
 
@@ -151,7 +156,7 @@ func NormalizeInterval(seconds int) int {
 	return seconds
 }
 
-// Run 启动调度循环，直到 ctx 结束。
+// Run 启动调度循环，直到 ctx 结束；退出前会取消所有在途尝试并等待其排空。
 func (s *Service) Run(ctx context.Context) {
 	ticker := time.NewTicker(TickInterval)
 	defer ticker.Stop()
@@ -159,6 +164,8 @@ func (s *Service) Run(ctx context.Context) {
 	for {
 		select {
 		case <-ctx.Done():
+			s.cancelAll()
+			s.wg.Wait()
 			return
 		case <-ticker.C:
 			s.tick(ctx)
@@ -166,32 +173,97 @@ func (s *Service) Run(ctx context.Context) {
 	}
 }
 
+// CancelTask 取消指定任务当前在途的尝试（若有），并清理其内存状态。
+func (s *Service) CancelTask(id string) {
+	s.mu.Lock()
+	cancel := s.inflight[id]
+	delete(s.ipv6Ready, id)
+	delete(s.unsupportedADs, id)
+	s.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (s *Service) clearTaskState(id string) {
+	s.mu.Lock()
+	delete(s.ipv6Ready, id)
+	delete(s.unsupportedADs, id)
+	s.mu.Unlock()
+}
+
+func (s *Service) cancelAll() {
+	s.mu.Lock()
+	cancels := make([]context.CancelFunc, 0, len(s.inflight))
+	for _, cancel := range s.inflight {
+		if cancel != nil {
+			cancels = append(cancels, cancel)
+		}
+	}
+	s.mu.Unlock()
+	for _, cancel := range cancels {
+		cancel()
+	}
+}
+
+func (s *Service) snapshotInflight() (ids []string, freeSlots int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.inflight) >= MaxConcurrentAttempts {
+		return nil, 0
+	}
+	ids = make([]string, 0, len(s.inflight))
+	for id := range s.inflight {
+		ids = append(ids, id)
+	}
+	return ids, MaxConcurrentAttempts - len(s.inflight)
+}
+
 func (s *Service) tick(ctx context.Context) {
-	tasks, err := s.st.DueHuntTasks(ctx, time.Now(), MaxConcurrentAttempts)
+	if ctx.Err() != nil {
+		return
+	}
+	inflightIDs, freeSlots := s.snapshotInflight()
+	if freeSlots <= 0 {
+		return
+	}
+	tasks, err := s.st.DueHuntTasks(ctx, time.Now(), freeSlots, inflightIDs...)
 	if err != nil {
-		slog.Warn("守候：读取到期任务失败", "err", err)
+		if ctx.Err() == nil {
+			slog.Warn("守候：读取到期任务失败", "err", err)
+		}
 		return
 	}
 
 	for i := range tasks {
+		if ctx.Err() != nil {
+			return
+		}
 		t := tasks[i]
-		if !s.claim(t.ID) {
+		attemptCtx, cancel := context.WithTimeout(ociclient.WithNoThrottleRetry(ctx), 4*time.Minute)
+		if !s.claim(t.ID, cancel) {
+			cancel()
 			continue
 		}
-		go func() {
-			defer s.release(t.ID)
-			s.attempt(ctx, &t)
-		}()
+		go func(task store.HuntTask, aCtx context.Context, aCancel context.CancelFunc) {
+			defer aCancel()
+			defer s.release(task.ID)
+			s.attempt(aCtx, &task)
+		}(t, attemptCtx, cancel)
 	}
 }
 
-func (s *Service) claim(id string) bool {
+func (s *Service) claim(id string, cancel context.CancelFunc) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.inflight[id] {
+	if len(s.inflight) >= MaxConcurrentAttempts {
 		return false
 	}
-	s.inflight[id] = true
+	if _, exists := s.inflight[id]; exists {
+		return false
+	}
+	s.inflight[id] = cancel
+	s.wg.Add(1)
 	return true
 }
 
@@ -199,14 +271,19 @@ func (s *Service) release(id string) {
 	s.mu.Lock()
 	delete(s.inflight, id)
 	s.mu.Unlock()
+	s.wg.Done()
 }
 
 // attempt 执行一次尝试并把结果写回任务。
 func (s *Service) attempt(ctx context.Context, t *store.HuntTask) {
-	// 用独立 context：一次尝试可能要先建 VCN，用户在这期间做别的操作
-	// 不该把它掐断，留下半个网络在那里没人收尾。
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 4*time.Minute)
+	// 派生带 4 分钟上限与禁 429 底层睡眠的子 context，同时保留父 context 的取消信号，
+	// 确保暂停/删除任务（CancelTask）或进程退出（Run）时立刻停手。
+	ctx, cancel := context.WithTimeout(ociclient.WithNoThrottleRetry(ctx), 4*time.Minute)
 	defer cancel()
+
+	if ctx.Err() != nil {
+		return
+	}
 
 	// 过期与次数上限在发请求之前判，省掉一次注定要被丢弃的调用。
 	if stop, reason := s.shouldStop(t); stop {
@@ -214,8 +291,30 @@ func (s *Service) attempt(ctx context.Context, t *store.HuntTask) {
 		return
 	}
 
-	client, acc, err := s.conns.ForID(ctx, t.AccountID)
+	acc, err := s.st.GetAccount(ctx, t.AccountID)
 	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+			return
+		}
+		s.finish(ctx, t, store.HuntFailed, "AuthFailed", i18n.M("hunt.creds_failed", err.Error()))
+		return
+	}
+	if !acc.Enabled {
+		// 账号已停用时静默推后下次尝试时刻，不解密凭据、不打 OCI，也不累加尝试次数。
+		until := time.Now().Add(time.Duration(NormalizeInterval(t.IntervalSeconds)) * time.Second)
+		_ = s.st.DeferHuntTasksForAccount(ctx, acc.ID, until)
+		return
+	}
+
+	client, err := s.conns.For(ctx, acc)
+	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+			return
+		}
+		if errors.Is(err, store.ErrProxyDisabled) {
+			s.reschedule(ctx, t, "ProxyDisabled", i18n.M("hunt.creds_failed", err.Error()), t.LastAD)
+			return
+		}
 		// 凭据拿不到属于账号级问题，重试没有意义。
 		s.finish(ctx, t, store.HuntFailed, "AuthFailed", i18n.M("hunt.creds_failed", err.Error()))
 		return
@@ -224,6 +323,10 @@ func (s *Service) attempt(ctx context.Context, t *store.HuntTask) {
 	spec, err := DecodeSpec(t.Spec)
 	if err != nil {
 		s.finish(ctx, t, store.HuntFailed, "BadRequest", err.Error())
+		return
+	}
+	if spec.SubnetID == "" && !spec.AutoCreateNetwork {
+		s.finish(ctx, t, store.HuntFailed, "BadRequest", i18n.M("hunt.no_subnet"))
 		return
 	}
 
@@ -235,29 +338,77 @@ func (s *Service) attempt(ctx context.Context, t *store.HuntTask) {
 	if t.Attempts > 0 {
 		if inst := s.findExisting(ctx, client, acc, t); inst != nil {
 			slog.Info("守候：发现上一轮其实已经建成", "task", t.ID, "instance", inst.ID)
-			s.succeed(ctx, t, client, acc, inst, spec, inst.AvailabilityDomain)
+			resolvedSubnet := spec.SubnetID
+			if resolvedSubnet == "" {
+				resolvedSubnet = s.preparedSubnet(t.ID)
+			}
+			s.succeed(ctx, t, client, acc, inst, spec, inst.AvailabilityDomain, resolvedSubnet)
+			return
+		}
+		if errors.Is(ctx.Err(), context.Canceled) {
 			return
 		}
 	}
 
-	ad, err := s.pickAD(ctx, client, acc, t)
+	ad, allADs, noViableHW, err := s.pickAD(ctx, client, acc, t)
 	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+			return
+		}
 		s.reschedule(ctx, t, "Transient", i18n.M("hunt.ads_failed", err.Error()), t.LastAD)
 		return
+	}
+	if noViableHW {
+		s.finishWithAD(ctx, t, t.LastAD, store.HuntFailed, "BadRequest", i18n.M("hunt.precheck_no_hw"))
+		return
+	}
+
+	// 前置容量检查放在自动建网与 IPv6 准备之前：
+	//
+	// 容量报告是只读接口，绝大多数轮次都会在这里因 OUT_OF_HOST_CAPACITY 被挡掉；
+	// 先做预检可以避免在没容量时提前创建空置 VCN/子网或每轮重复枚举网络资源。
+	// 若某个可用域返回 HARDWARE_NOT_SUPPORTED，将其从候选轮转中剔除；若所有候选 AD
+	// 均不支持该规格硬件，立即终止任务而不是空转轮询 7 天。
+	if t.PrecheckCapacity {
+		status, reason, abortErr := s.noCapacity(ctx, client, acc, t, ad, spec)
+		if abortErr != nil {
+			if errors.Is(abortErr, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+				return
+			}
+			s.handleLaunchError(ctx, t, acc, ad, abortErr)
+			return
+		}
+		switch status {
+		case precheckHardwareUnsupported:
+			if s.markUnsupportedAD(t.ID, ad, allADs) == 0 {
+				s.finishWithAD(ctx, t, ad, store.HuntFailed, "BadRequest", reason)
+				return
+			}
+			s.record(ctx, t, store.HuntAttempt{
+				Class: "OutOfCapacity", Error: reason, AD: ad,
+				NextAt: time.Now().Add(nextDelay(t)),
+			})
+			return
+		case precheckOutOfCapacity:
+			s.record(ctx, t, store.HuntAttempt{
+				Class: "OutOfCapacity", Error: reason, AD: ad,
+				NextAt: time.Now().Add(nextDelay(t)),
+			})
+			return
+		}
 	}
 
 	subnetID := spec.SubnetID
 	if subnetID == "" {
-		if !spec.AutoCreateNetwork {
-			s.finish(ctx, t, store.HuntFailed, "BadRequest", i18n.M("hunt.no_subnet"))
-			return
-		}
 		netResult, err := netsvc.EnsureNetwork(ctx, client, netsvc.EnsureNetworkOptions{
 			Region:        t.Region,
 			CompartmentID: acc.CompartmentOCID,
 			EnableIPv6:    spec.EnableIPv6,
 		})
 		if err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+				return
+			}
 			s.reschedule(ctx, t, "Transient", i18n.M("hunt.network_failed", shortErr(err)), ad)
 			return
 		}
@@ -269,6 +420,9 @@ func (s *Service) attempt(ctx context.Context, t *store.HuntTask) {
 	if spec.EnableIPv6 && !s.ipv6Prepared(t.ID, subnetID) {
 		prep, err := netsvc.PrepareIPv6(ctx, client, t.Region, subnetID)
 		if err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+				return
+			}
 			s.reschedule(ctx, t, "Transient", i18n.M("hunt.v6_failed", shortErr(err)), ad)
 			return
 		}
@@ -278,34 +432,32 @@ func (s *Service) attempt(ctx context.Context, t *store.HuntTask) {
 		s.markIPv6Prepared(t.ID, subnetID)
 	}
 
-	// 前置容量检查。
-	//
-	// 容量报告是只读接口，LaunchInstance 才是 Oracle 风控盯的那个——
-	// 用一次只读换掉一次创建，是这里性价比最高的一处。绝大多数轮次都会在
-	// 这里被挡掉，真正发出去的创建请求能降一个数量级。
-	//
-	// 只当过滤器，不当判据：报告说有货仍然可能创建失败（宿主机池的整体状态
-	// 不等于那一瞬间的分配结果），所以"有货"只是放行，不是宣布成功。
-	// 查询本身失败时一律放行——宁可多试一次，也不要因为一个只读接口抽风
-	// 就把整个任务卡死。
-	if t.PrecheckCapacity {
-		if skip, reason := s.noCapacity(ctx, client, acc, t, ad, spec); skip {
-			s.record(ctx, t, store.HuntAttempt{
-				Class: "OutOfCapacity", Error: reason, AD: ad,
-				NextAt: time.Now().Add(nextDelay(t)),
-			})
-			return
-		}
+	// 真正发起创建前重查一次库内状态：若任务在建网或预检期间已被暂停/删除，绝不发出创建请求。
+	if ctx.Err() != nil {
+		return
+	}
+	fresh, err := s.st.GetHuntTask(ctx, t.ID)
+	if err != nil || fresh.State != store.HuntRunning {
+		return
 	}
 
 	req := buildLaunchRequest(acc.CompartmentOCID, ad, subnetID, t.ID, spec)
 	created, err := client.LaunchInstance(ctx, t.Region, req)
 	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+			return
+		}
 		s.handleLaunchError(ctx, t, acc, ad, err)
 		return
 	}
 
-	s.succeed(ctx, t, client, acc, created, spec, ad)
+	s.succeed(ctx, t, client, acc, created, spec, ad, subnetID)
+}
+
+func (s *Service) preparedSubnet(taskID string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.ipv6Ready[taskID]
 }
 
 func (s *Service) ipv6Prepared(taskID, subnetID string) bool {
@@ -357,36 +509,67 @@ func (s *Service) findExisting(ctx context.Context, client *ociclient.Client,
 	return nil
 }
 
-// pickAD 选下一个要试的可用域。
+// pickAD 选下一个要试的可用域，自动过滤本任务已确认为 HARDWARE_NOT_SUPPORTED 的可用域。
 //
-// 容量在可用域之间不均衡，只盯一个会显著降低命中率。失败即前进，
-// 不在同一个 AD 上连续撞。
+// 容量在可用域之间不均衡，只盯一个会显著降低命中率。失败即前进，不在同一个 AD 上连续撞。
+// 若所有候选 AD 都已被标记为不支持目标硬件，返回 noViableHW=true 以便上层立即终止任务。
 func (s *Service) pickAD(ctx context.Context, client *ociclient.Client,
-	acc *store.Account, t *store.HuntTask) (string, error) {
+	acc *store.Account, t *store.HuntTask) (string, []string, bool, error) {
 
 	ads := t.ADList()
 	if len(ads) == 0 {
 		list, err := client.ListAvailabilityDomains(ctx, t.Region, acc.CompartmentOCID)
 		if err != nil {
-			return "", err
+			return "", nil, false, err
 		}
 		for _, a := range list {
 			ads = append(ads, a.Name)
 		}
 	}
 	if len(ads) == 0 {
-		return "", i18n.Err("hunt.no_ads")
+		return "", nil, false, i18n.Err("hunt.no_ads")
 	}
 
 	// 从上次用过的那个往后挪一格。找不到（首次、或 AD 列表变了）就从头开始。
-	idx := 0
+	start := 0
 	for i, a := range ads {
 		if a == t.LastAD {
-			idx = (i + 1) % len(ads)
+			start = (i + 1) % len(ads)
 			break
 		}
 	}
-	return ads[idx], nil
+
+	s.mu.Lock()
+	unsupported := s.unsupportedADs[t.ID]
+	for offset := 0; offset < len(ads); offset++ {
+		candidate := ads[(start+offset)%len(ads)]
+		if !unsupported[candidate] {
+			s.mu.Unlock()
+			return candidate, ads, false, nil
+		}
+	}
+	s.mu.Unlock()
+	return "", ads, true, nil
+}
+
+// markUnsupportedAD 记录某任务的指定可用域不支持目标规格硬件，并返回剩余仍可尝试的候选可用域数量。
+func (s *Service) markUnsupportedAD(taskID, ad string, allADs []string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m := s.unsupportedADs[taskID]
+	if m == nil {
+		m = make(map[string]bool, len(allADs))
+		s.unsupportedADs[taskID] = m
+	}
+	m[ad] = true
+
+	remaining := 0
+	for _, candidate := range allADs {
+		if !m[candidate] {
+			remaining++
+		}
+	}
+	return remaining
 }
 
 const tagKey = "ocicore-hunt"
@@ -473,10 +656,12 @@ func (s *Service) handleLaunchError(ctx context.Context, t *store.HuntTask,
 		if apiErr != nil && apiErr.Backoff() > 0 {
 			until = time.Now().Add(apiErr.Backoff())
 		}
-		if e := s.st.DeferHuntTasksForAccount(ctx, acc.ID, until); e != nil {
+		wctx, cancel := storeCtx(ctx)
+		defer cancel()
+		if e := s.st.DeferHuntTasksForAccount(wctx, acc.ID, until); e != nil {
 			slog.Warn("守候：账号级降速失败", "account", acc.ID, "err", e)
 		}
-		s.record(ctx, t, store.HuntAttempt{
+		s.record(wctx, t, store.HuntAttempt{
 			Class: name, Error: i18n.M("hunt.throttled", msg),
 			AD: ad, NextAt: until,
 		})
@@ -516,16 +701,30 @@ func (s *Service) reschedule(ctx context.Context, t *store.HuntTask, class, msg,
 	})
 }
 
+func storeCtx(ctx context.Context) (context.Context, context.CancelFunc) {
+	if ctx.Err() == nil {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(context.Background(), 5*time.Second)
+}
+
 func (s *Service) record(ctx context.Context, t *store.HuntTask, a store.HuntAttempt) {
-	if err := s.st.RecordHuntAttempt(ctx, t.ID, a); err != nil &&
+	wctx, cancel := storeCtx(ctx)
+	defer cancel()
+	if err := s.st.RecordHuntAttempt(wctx, t.ID, a); err != nil &&
 		!errors.Is(err, store.ErrHuntNotFound) {
 		slog.Warn("守候：写回尝试结果失败", "task", t.ID, "err", err)
 	}
 }
 
 func (s *Service) finish(ctx context.Context, t *store.HuntTask, state, class, msg string) {
+	s.finishWithAD(ctx, t, t.LastAD, state, class, msg)
+}
+
+func (s *Service) finishWithAD(ctx context.Context, t *store.HuntTask, ad, state, class, msg string) {
+	s.clearTaskState(t.ID)
 	s.record(ctx, t, store.HuntAttempt{
-		Class: class, Error: msg, AD: t.LastAD, State: state,
+		Class: class, Error: msg, AD: ad, State: state,
 		// 停下来的任务不再排期。
 		NextAt: time.Time{},
 	})
@@ -536,16 +735,20 @@ func (s *Service) finish(ctx context.Context, t *store.HuntTask, state, class, m
 }
 
 func (s *Service) succeed(ctx context.Context, t *store.HuntTask, client *ociclient.Client,
-	acc *store.Account, inst *ociclient.Instance, spec Spec, ad string) {
+	acc *store.Account, inst *ociclient.Instance, spec Spec, ad, subnetID string) {
 
+	s.clearTaskState(t.ID)
 	s.record(ctx, t, store.HuntAttempt{
 		Class: "Succeeded", Error: "", AD: ad,
 		State: store.HuntSucceeded, InstanceID: inst.ID,
 		NextAt: time.Time{},
 	})
 
+	if subnetID == "" {
+		subnetID = spec.SubnetID
+	}
 	if s.onLaunch != nil {
-		s.onLaunch(ctx, t, inst, t.Region, spec.SubnetID, spec.ImageID)
+		s.onLaunch(ctx, t, inst, t.Region, subnetID, spec.ImageID)
 	}
 	if s.onEvent != nil {
 		s.onEvent(ctx, "hunt.succeeded", i18n.M("hunt.ok_title", t.Name),
@@ -567,15 +770,23 @@ func shortErr(err error) string {
 	return msg
 }
 
-// noCapacity 查一次容量报告，返回"是否该跳过这一轮"。
+type precheckOutcome uint8
+
+const (
+	precheckAvailable precheckOutcome = iota
+	precheckOutOfCapacity
+	precheckHardwareUnsupported
+)
+
+// noCapacity 查一次容量报告，返回预检结论以及需要中止本轮的严重错误。
 //
-// 三种情况明确区分：
-//   - OUT_OF_HOST_CAPACITY  → 跳过，省下一次创建请求
-//   - HARDWARE_NOT_SUPPORTED → 也跳过，而且这个状态不会因为等待而改变，
-//     文案里要说清楚，否则用户会盯着一个永远不可能成功的任务干等
-//   - 其余（含查询失败）    → 放行，照常尝试
+// 四种情况明确区分：
+//   - OUT_OF_HOST_CAPACITY   → 跳过本轮，省下一次建网与创建请求
+//   - HARDWARE_NOT_SUPPORTED → 标记该 AD 永久不支持，若全部 AD 均不支持则立即失败停止
+//   - 429 限流或账号致命错误 → 返回 abortErr 交给 handleLaunchError 退避或停机，绝不再打创建请求
+//   - 其余（含普通查询失败） → 放行，照常尝试
 func (s *Service) noCapacity(ctx context.Context, client *ociclient.Client,
-	acc *store.Account, t *store.HuntTask, ad string, spec Spec) (bool, string) {
+	acc *store.Account, t *store.HuntTask, ad string, spec Spec) (precheckOutcome, string, error) {
 
 	req := ociclient.CapacityShapeRequest{InstanceShape: spec.Shape}
 	if spec.Ocpus > 0 || spec.MemoryInGBs > 0 {
@@ -589,17 +800,25 @@ func (s *Service) noCapacity(ctx context.Context, client *ociclient.Client,
 	report, err := client.CreateCapacityReport(ctx, t.Region, ad,
 		[]ociclient.CapacityShapeRequest{req})
 	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+			return precheckAvailable, "", err
+		}
+		if apiErr, ok := ociclient.AsAPIError(err); ok {
+			if apiErr.Class == ociclient.ClassThrottled || apiErr.Class.AccountFatal() {
+				return precheckAvailable, "", err
+			}
+		}
 		// 放行。容量报告只是优化，不该成为新的故障点。
 		slog.Debug("守候：容量预检失败，按原计划尝试", "task", t.ID, "err", err)
-		return false, ""
+		return precheckAvailable, "", nil
 	}
 
 	switch report.StatusOf(spec.Shape) {
 	case ociclient.CapacityOutOfHost:
-		return true, i18n.M("hunt.precheck_out")
+		return precheckOutOfCapacity, i18n.M("hunt.precheck_out"), nil
 	case ociclient.CapacityHardwareNotSupported:
-		return true, i18n.M("hunt.precheck_no_hw")
+		return precheckHardwareUnsupported, i18n.M("hunt.precheck_no_hw"), nil
 	default:
-		return false, ""
+		return precheckAvailable, "", nil
 	}
 }

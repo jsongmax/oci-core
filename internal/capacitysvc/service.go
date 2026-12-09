@@ -93,12 +93,29 @@ func (s *Service) tick(ctx context.Context) {
 
 // probeOne 查一个监控项并写回结果。
 func (s *Service) probeOne(ctx context.Context, w *store.CapacityWatch) error {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 45*time.Second)
+	ctx, cancel := context.WithTimeout(ociclient.WithNoThrottleRetry(ctx), 45*time.Second)
 	defer cancel()
 
-	client, _, err := s.conns.ForID(ctx, w.AccountID)
+	acc, err := s.st.GetAccount(ctx, w.AccountID)
 	if err != nil {
-		// 拿不到凭据就把它排到队尾，不要每轮都优先重试同一个坏项。
+		if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+			return err
+		}
+		_ = s.st.TouchCapacityWatch(ctx, w.ID, i18n.M("cap.creds_failed", err.Error()))
+		return err
+	}
+	if !acc.Enabled {
+		// 账号已停用时仅推进检查时间戳避免堵在队首，不解密凭据也不访问 OCI。
+		_ = s.st.TouchCapacityWatch(ctx, w.ID, w.LastError)
+		return nil
+	}
+
+	client, err := s.conns.For(ctx, acc)
+	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+			return err
+		}
+		// 拿不到凭据或代理被停用就把它排到队尾，不要每轮都优先重试同一个坏项。
 		_ = s.st.TouchCapacityWatch(ctx, w.ID, i18n.M("cap.creds_failed", err.Error()))
 		return err
 	}
@@ -106,6 +123,9 @@ func (s *Service) probeOne(ctx context.Context, w *store.CapacityWatch) error {
 	report, err := s.Probe(ctx, client, w.Region,
 		w.AvailabilityDomain, w.Shape, w.Ocpus, w.MemoryGB)
 	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+			return err
+		}
 		_ = s.st.TouchCapacityWatch(ctx, w.ID, shortErr(err))
 		return err
 	}
