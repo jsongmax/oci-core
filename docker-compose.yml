@@ -45,14 +45,11 @@ services:
 
     security_opt:
       - no-new-privileges:true
-
-    # 只读根文件系统。理论上可行——程序只往数据卷和 stdout 写，
-    # SQLite 的临时文件走 TMPDIR（下面的 tmpfs）——但我没有在真实
-    # Docker 环境里验证过，所以默认不开。
-    # 自己确认容器能正常启动、能添加账号之后再打开：
-    # read_only: true
-    # tmpfs:
-    #   - /tmp
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp
 
 volumes:
   ocicore-data:

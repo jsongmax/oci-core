@@ -73,7 +73,7 @@ COPY --from=build /out/ocicore /usr/local/bin/ocicore
 
 # 数据目录。master.key 与加密后的 OCI 私钥都在这里，必须挂成持久卷——
 # 丢了这个目录，所有已保存的账号私钥都解不开，只能重新添加。
-RUN mkdir -p /app/data && chown -R ocicore:ocicore /app
+RUN mkdir -m 0700 -p /app/data && chown -R ocicore:ocicore /app && chmod 0700 /app/data
 VOLUME ["/app/data"]
 
 USER ocicore

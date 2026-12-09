@@ -15,11 +15,22 @@ data/
 node_modules/
 web/node_modules/
 web/dist/
+web/dist-demo
 internal/web/dist/
+dist/
 
 .git/
 .github/
+.gotmp
+.claude
+.acl-recovery
+docs
+scripts
+AUDIT_*.md
+ocicore
+oci-tools
 *.exe
+*.test
 Dockerfile
 docker-compose.yml
 .dockerignore

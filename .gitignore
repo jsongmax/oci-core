@@ -1,8 +1,16 @@
-# 构建产物
+# 构建产物与测试二进制
 /dist/
+/ocicore
+/ocicore.exe
 /oci-tools
 /oci-tools.exe
-/.gotmp/
+*.test
+*.test.exe
+.gotmp/
+
+# 本地代理工作区与权限备份（不入库）
+.claude/
+.acl-recovery/
 
 # 运行期数据 —— 绝对不能提交：master.key 是所有 OCI 私钥的解密钥匙
 /data/
