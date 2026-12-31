@@ -14,6 +14,7 @@ import {
 } from '@/lib/mask'
 import { ocidTail, shortAd, sshUserFor, toAccount, toInstance, toQuota } from '@/lib/adapt'
 import { cidrError, isWideOpenIngress, parsePorts } from '@/lib/securityRules'
+import { isBillingDataStatus } from '@/lib/billing'
 import { useOverlayStack } from '@/composables/useOverlayStack'
 import type { AccountDTO, AccountQuotaDTO, InstanceDTO } from '@/api/types'
 
@@ -186,6 +187,15 @@ describe('DTO adapters & security rule helpers', () => {
     assert.equal(isWideOpenIngress('ingress', 'all', '0.0.0.0/0', null), true)
     assert.equal(isWideOpenIngress('ingress', '6', '0.0.0.0/0', { min: 22, max: 22 }), false)
     assert.equal(isWideOpenIngress('egress', 'all', '0.0.0.0/0', null), false)
+  })
+
+  it('treats both ok and free billing egress statuses as successful data responses', () => {
+    assert.equal(isBillingDataStatus('ok'), true)
+    assert.equal(isBillingDataStatus('free'), true)
+    assert.equal(isBillingDataStatus('no_permission'), false)
+    assert.equal(isBillingDataStatus('disabled'), false)
+    assert.equal(isBillingDataStatus('error'), false)
+    assert.equal(isBillingDataStatus(undefined), false)
   })
 })
 

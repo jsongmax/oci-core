@@ -16,6 +16,7 @@ import { t, intlLocale } from '@/i18n'
 import { computed, defineAsyncComponent, onMounted, ref, watch } from 'vue'
 import { useStore } from '@/store'
 import { acctColor, byteScale, formatGB, pct, usageTone } from '@/lib/format'
+import { isBillingDataStatus } from '@/lib/billing'
 import { relativeTime } from '@/lib/adapt'
 import {
   billing as billingApi, errorText,
@@ -179,6 +180,7 @@ async function loadDetail(refresh = false) {
  * 两者的时间窗不同，不能拿明细里的出站流量去和 10 TB 比。
  */
 const egress = ref<BillingEgressDTO | null>(null)
+const egressOk = computed(() => isBillingDataStatus(egress.value?.status))
 const egressLoading = ref(false)
 const egressError = ref('')
 let egressSeq = 0
@@ -484,7 +486,7 @@ const currencyLabel = (c: string) => (c && c !== '—' ? ' · ' + c : '')
           <div class="egress-month">
             <div class="egress-month__head">
               <span class="t-2xs dim-3">{{ t.billing.monthEgress }}<template v-if="egress">{{ t.billing.utc(egress.month) }}</template></span>
-              <span v-if="egress && egress.status === 'ok'" class="mono t-xs"
+              <span v-if="egress && egressOk" class="mono t-xs"
                     :style="{ color: usageTone(egress.usedGb, egress.freeGb) }">
                 {{ formatGB(egress.usedGb) }} / {{ formatGB(egress.freeGb) }}
                 · {{ pct(egress.usedGb, egress.freeGb) }}%
@@ -492,8 +494,8 @@ const currencyLabel = (c: string) => (c && c !== '—' ? ' · ' + c : '')
             </div>
             <span v-if="egressLoading && !egress" class="skeleton egress-month__sk" :aria-label="t.billing.querying" />
             <p v-else-if="egressError" class="t-2xs egress-month__msg egress-month__err">{{ egressError }}</p>
-            <p v-else-if="egress && egress.status !== 'ok'" class="t-2xs egress-month__msg egress-month__err">
-              {{ egress.error || t.billing.queryFailed }}
+            <p v-else-if="egress && !egressOk" class="t-2xs egress-month__msg egress-month__err">
+              {{ egress.error || t.billing.status[egress.status] || t.billing.queryFailed }}
             </p>
             <template v-else-if="egress">
               <span class="egress-month__track">
