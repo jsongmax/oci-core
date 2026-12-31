@@ -270,7 +270,27 @@ func TestStorageUpdateVolumeUsesGetVolumeAndBootVolumeTargetedSync(t *testing.T)
 		t.Fatalf("volume update job status = %s, error = %s", job.Status, job.Error)
 	}
 
-	// 3. 引导卷扩容后定向同步 instances.boot_volume_gb / boot_volume_vpus。
+	// 3. 普通块存储卷仍支持 VPU 0（低成本档）；引导卷不支持 VPU 0，必须返回 400 invalid_vpus。
+	zeroVpus := int64(0)
+	volZeroResp := h.do(http.MethodPatch, "/api/storage/volumes/vol-1?accountId="+acc.ID+"&region=ap-tokyo-1",
+		map[string]any{"vpusPerGb": zeroVpus}, true)
+	expectStatus(t, volZeroResp, http.StatusAccepted)
+	volZeroSub := decode[struct {
+		Job store.Job `json:"job"`
+	}](t, volZeroResp)
+	if job := waitJobFinished(t, h, volZeroSub.Job.ID); job.Status != store.JobSucceeded {
+		t.Fatalf("block volume vpu=0 job status = %s, error = %s", job.Status, job.Error)
+	}
+
+	bvZeroResp := h.do(http.MethodPatch, "/api/storage/boot-volumes/bv-1?accountId="+acc.ID+"&region=ap-tokyo-1",
+		map[string]any{"vpusPerGb": zeroVpus}, true)
+	expectStatus(t, bvZeroResp, http.StatusBadRequest)
+	bvZeroErr := decode[errorBody](t, bvZeroResp)
+	if bvZeroErr.Code != "invalid_vpus" {
+		t.Errorf("boot volume vpu=0 code = %q, want invalid_vpus", bvZeroErr.Code)
+	}
+
+	// 4. 引导卷扩容后定向同步 instances.boot_volume_gb / boot_volume_vpus。
 	bvResp := h.do(http.MethodPatch, "/api/storage/boot-volumes/bv-1?accountId="+acc.ID+"&region=ap-tokyo-1",
 		map[string]any{"sizeInGbs": 80, "vpusPerGb": vpus}, true)
 	expectStatus(t, bvResp, http.StatusAccepted)

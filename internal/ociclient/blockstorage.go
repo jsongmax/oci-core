@@ -450,13 +450,22 @@ func ValidateVolumeResize(currentGBs, targetGBs int64) error {
 	return nil
 }
 
-// ValidateVpus 校验 VPU 档位。OCI 只接受 0 与 10 起步、以 10 为步长的值。
+// ValidateVpus 校验块存储卷的 VPU 档位。OCI 只接受 0（低成本档）与 10–120 之间以 10 为步长的值。
 func ValidateVpus(vpus int64) error {
 	if vpus == 0 {
 		return nil
 	}
 	if vpus < 10 || vpus > 120 || vpus%10 != 0 {
 		return i18n.Err("oci.vpu_invalid", vpus)
+	}
+	return nil
+}
+
+// ValidateBootVolumeVpus 校验引导卷的 VPU 档位。
+// OCI 引导卷不支持 0（低成本档仅普通块存储卷可用），最低 10（Balanced），步长 10，上限 120。
+func ValidateBootVolumeVpus(vpus int64) error {
+	if vpus < 10 || vpus > 120 || vpus%10 != 0 {
+		return i18n.Err("oci.boot_vpu_invalid", vpus)
 	}
 	return nil
 }

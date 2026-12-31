@@ -165,6 +165,19 @@ func TestValidateVpus(t *testing.T) {
 	}
 }
 
+func TestValidateBootVolumeVpus(t *testing.T) {
+	for _, ok := range []int64{10, 20, 30, 120} {
+		if err := ValidateBootVolumeVpus(ok); err != nil {
+			t.Errorf("引导卷 VPU %d 应当合法: %v", ok, err)
+		}
+	}
+	for _, bad := range []int64{0, 5, 15, 130, -10} {
+		if err := ValidateBootVolumeVpus(bad); err == nil {
+			t.Errorf("引导卷 VPU %d 应当被拒绝", bad)
+		}
+	}
+}
+
 // 流量类指标是累积计数器，必须用 rate 才有意义；用 mean 得到的是计数器均值。
 func TestDefaultAggregationFor(t *testing.T) {
 	rateMetrics := []string{

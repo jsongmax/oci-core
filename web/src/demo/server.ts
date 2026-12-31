@@ -1457,6 +1457,9 @@ const volumeJob = (kind: string, label: string, apply: () => string) =>
   submit({ kind, title: label, steps: [L('提交修改', 'Submitting the change'), L('等待卷落定', 'Waiting for the volume to settle')], ms: 3000, run: () => ({ summary: apply() }) })
 on('PATCH', '/api/storage/boot-volumes/{id}', (p, _, b) => {
   const i = instances.find(x => x.dto.bootVolumeId === p.id) ?? fail(404, 'not_found', L('引导卷不存在', 'Boot volume not found'))
+  if (b.vpusPerGb !== undefined && (b.vpusPerGb < 10 || b.vpusPerGb > 120 || b.vpusPerGb % 10 !== 0)) {
+    fail(400, 'invalid_vpus', L(`引导卷 VPU 只能是 10–120 之间 10 的倍数（不支持 0），当前 ${b.vpusPerGb}`, `Boot volume VPU must be a multiple of 10 between 10 and 120 (0 is not supported; got ${b.vpusPerGb})`))
+  }
   return volumeJob('storage.boot_volume', L('修改引导卷 · ', 'Edit boot volume · ') + i.dto.displayName, () => {
     if (b.sizeInGbs) i.dto.bootVolumeGb = b.sizeInGbs
     if (b.vpusPerGb !== undefined) i.dto.bootVolumeVpus = b.vpusPerGb

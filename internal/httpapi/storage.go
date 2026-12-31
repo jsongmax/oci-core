@@ -72,7 +72,7 @@ func (s *Server) handleUpdateBootVolume(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 	if req.VpusPerGB != nil {
-		if err := ociclient.ValidateVpus(*req.VpusPerGB); err != nil {
+		if err := ociclient.ValidateBootVolumeVpus(*req.VpusPerGB); err != nil {
 			writeError(w, http.StatusBadRequest, "invalid_vpus", err.Error())
 			return
 		}

@@ -129,8 +129,8 @@ const quotaText = computed(() => {
  *   IOPS/GB       = 1.5 × VPU + 45      单卷上限 2,500 × VPU
  *   吞吐 KB/s/GB  = 12  × VPU + 360     单卷上限 20 × VPU + 280（MB/s）
  *
- * VPU = 0（低成本档）不在这条线上，单列：2 IOPS/GB、上限 3,000；
- * 240 KB/s per GB、上限 480 MB/s。
+ * 引导卷在 OCI 侧不支持 0 VPU（最低 10 = Balanced）；v <= 0 仅在引导卷尚未同步时
+ * 作兜底计算，避免出现负值。
  *
  * 来源：https://docs.oracle.com/en-us/iaas/Content/Block/Concepts/blockvolumeperformance.htm
  * 核对日期：2026-08-20
@@ -308,7 +308,7 @@ function applyShape() {
       </label>
       <label class="slider">
         <span class="slider__head"><span>VPU</span><span class="mono">{{ vpu }}</span></span>
-        <input type="range" min="0" max="120" step="10" v-model.number="vpu" />
+        <input type="range" min="10" max="120" step="10" v-model.number="vpu" />
         <span class="slider__hint mono">{{ t.bootVol.estimate(iops, throughput) }}</span>
       </label>
       <QuotaMeter v-if="account.quota.blockLimit" :label="t.bootVol.projectedUsage"
